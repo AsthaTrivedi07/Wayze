@@ -3,8 +3,11 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:location/location.dart';
+import 'package:flutter_tts/flutter_tts.dart';
 import '../services/routing_service.dart';
 import '../services/traffic_intelligence.dart';
+import '../services/history_service.dart';
 import '../models/route_history.dart';
 import '../models/navigation_models.dart';
 
@@ -36,26 +39,79 @@ class _MapScreenState extends State<MapScreen> {
   bool _showTrafficLegend = true;
   List<TrafficSegment> _trafficSegments = [];
   bool _showNavigationPanel = false;
-  int _currentStepIndex = 0; // Track current navigation step
   int? _highlightedSegmentIndex; // Track highlighted segment for interaction
   List<List<LatLng>> _navigationSegments = []; // Route split by navigation steps
   
-  // Navigation simulation
+  // GPS-based navigation - REAL location tracking with intelligent behavior
   bool _isNavigating = false;
-  Timer? _navigationTimer;
-  int _currentWaypointIndex = 0;
-  LatLng? _currentUserPosition;
+  Location _location = Location();
+  StreamSubscription<LocationData>? _locationSubscription;
+  
+  // Single Source of Truth for car position - GPS driven
+  LatLng? _carPosition; // Updated by GPS stream
+  LatLng? _previousCarPosition; // For bearing calculation and smooth movement
+  List<LatLng> _routePoints = []; // Route coordinates for snapping
   double _currentBearing = 0.0;
+  int _currentStepIndex = 0;
+  
+  // Intelligent navigation features
+  bool _isOffRoute = false;
+  bool _isRecalculating = false;
+  DateTime? _lastRecalculationTime;
+  Timer? _smoothMovementTimer;
+  
+  // 🔊 VOICE NAVIGATION
+  FlutterTts _flutterTts = FlutterTts();
+  bool _voiceEnabled = true;
+  String? _lastSpokenInstruction;
+  
+  // 📊 TRIP ANALYTICS
+  DateTime? _tripStartTime;
+  double _totalDistanceTraveled = 0.0;
+  double _currentSpeed = 0.0; // km/h
+  int _offRouteCount = 0;
+  int _recalculationCount = 0;
+  List<LatLng> _travelPath = []; // Track actual path taken
+  
+  // 📷 SMART CAMERA ZOOM
+  double _currentZoom = 15.0;
+  Timer? _zoomUpdateTimer;
+  
+  // GPS settings
+  static const double _snapThreshold = 50.0; // meters - snap to route within this distance
+  static const double _offRouteThreshold = 50.0; // meters - trigger recalculation
+  static const double _arrivalThreshold = 30.0; // meters - trip completion threshold
+  static const Duration _recalculationCooldown = Duration(seconds: 10); // Prevent spam recalculation
+  static const Duration _smoothMovementDuration = Duration(milliseconds: 400); // Smooth animation
+  static const double _voiceDistanceThreshold = 100.0; // meters - speak instruction distance
+  
+  // Camera follow toggle
+  bool _isFollowing = true;
 
   @override
   void initState() {
     super.initState();
     _loadRoute();
+    _initializeTTS();
+  }
+
+  /// Initialize Text-to-Speech for voice navigation
+  void _initializeTTS() async {
+    await _flutterTts.setLanguage("en-US");
+    await _flutterTts.setSpeechRate(0.8);
+    await _flutterTts.setVolume(1.0);
+    await _flutterTts.setPitch(1.0);
+    
+    print('🔊 Voice navigation initialized');
   }
 
   @override
   void dispose() {
-    _navigationTimer?.cancel();
+    // Cancel GPS location subscription and timers
+    _locationSubscription?.cancel();
+    _smoothMovementTimer?.cancel();
+    _zoomUpdateTimer?.cancel();
+    _flutterTts.stop();
     super.dispose();
   }
 
@@ -82,6 +138,12 @@ class _MapScreenState extends State<MapScreen> {
           _trafficSegments = trafficSegments;
           _isLoading = false;
         });
+        
+        // ✅ FIX 5: Initialize route points and car position when route is generated
+        _onRouteGenerated(route.coordinates);
+        
+        // Align navigation steps with route coordinates
+        _alignStepsWithRoute();
         
         // Split route into navigation segments
         _splitRouteIntoSegments();
@@ -119,6 +181,68 @@ class _MapScreenState extends State<MapScreen> {
         padding: const EdgeInsets.all(50),
       ),
     );
+  }
+
+  /// Initialize route points and get initial GPS position
+  void _onRouteGenerated(List<LatLng> points) async {
+    setState(() {
+      _routePoints = points;
+      _currentStepIndex = 0;
+    });
+    
+    // Get initial GPS position
+    try {
+      final locationData = await _location.getLocation();
+      final gpsPosition = LatLng(locationData.latitude!, locationData.longitude!);
+      
+      // Snap initial position to route or use GPS directly
+      final snappedPosition = _snapToRoute(gpsPosition, _routePoints);
+      
+      setState(() {
+        _carPosition = snappedPosition;
+      });
+      
+      // Center map on current position
+      _mapController.move(_carPosition!, 15);
+      print('🗺️ Route generated: ${points.length} points, GPS position: $_carPosition');
+    } catch (e) {
+      print('❌ Failed to get initial GPS position: $e');
+      // Fallback to route start
+      setState(() {
+        _carPosition = points.first;
+      });
+      _mapController.move(_carPosition!, 15);
+    }
+  }
+
+  /// Align navigation steps with route coordinates - PART 2 FIX
+  void _alignStepsWithRoute() {
+    if (_routeResult == null || _routeResult!.navigationSteps.isEmpty) return;
+
+    final steps = _routeResult!.navigationSteps;
+    final routeCoordinates = _routeResult!.coordinates;
+
+    // Assign coordinates FROM route to ensure steps lie ON the route
+    for (int i = 0; i < steps.length; i++) {
+      int index = (i * routeCoordinates.length / steps.length).floor();
+      // Ensure index is within bounds
+      if (index >= routeCoordinates.length) {
+        index = routeCoordinates.length - 1;
+      }
+      
+      // Create new step with aligned coordinate
+      final originalStep = steps[i];
+      steps[i] = NavigationStep(
+        instruction: originalStep.instruction,
+        distance: originalStep.distance,
+        duration: originalStep.duration,
+        roadName: originalStep.roadName,
+        type: originalStep.type,
+        coordinate: routeCoordinates[index], // Assign coordinate FROM route
+      );
+    }
+
+    print('🗺️  Aligned ${steps.length} navigation steps with route coordinates');
   }
 
   /// Split route polyline into segments based on navigation steps
@@ -181,68 +305,620 @@ class _MapScreenState extends State<MapScreen> {
     return latDiff * latDiff + lngDiff * lngDiff; // Squared distance is sufficient for comparison
   }
 
-  /// Start navigation simulation
-  void _startNavigation() {
-    if (_routeResult == null || _routeResult!.coordinates.isEmpty) return;
+  /// Calculate distance between two points in meters (Haversine formula)
+  double _calculateDistanceInMeters(LatLng p1, LatLng p2) {
+    const double earthRadius = 6371000; // Earth's radius in meters
+    
+    final lat1Rad = p1.latitude * math.pi / 180;
+    final lat2Rad = p2.latitude * math.pi / 180;
+    final deltaLatRad = (p2.latitude - p1.latitude) * math.pi / 180;
+    final deltaLngRad = (p2.longitude - p1.longitude) * math.pi / 180;
+
+    final a = math.sin(deltaLatRad / 2) * math.sin(deltaLatRad / 2) +
+        math.cos(lat1Rad) * math.cos(lat2Rad) *
+        math.sin(deltaLngRad / 2) * math.sin(deltaLngRad / 2);
+    final c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+
+    return earthRadius * c;
+  }
+
+  /// Snap GPS position to nearest route point
+  LatLng _snapToRoute(LatLng gpsPosition, List<LatLng> routePoints) {
+    if (routePoints.isEmpty) return gpsPosition;
+
+    double minDistance = double.infinity;
+    LatLng nearestPoint = gpsPosition;
+
+    for (final routePoint in routePoints) {
+      final distance = _calculateDistanceInMeters(gpsPosition, routePoint);
+      if (distance < minDistance) {
+        minDistance = distance;
+        nearestPoint = routePoint;
+      }
+    }
+
+    // Only snap if within threshold, otherwise use GPS directly
+    if (minDistance <= _snapThreshold) {
+      print('📍 GPS snapped to route: ${minDistance.toStringAsFixed(1)}m away');
+      return nearestPoint;
+    } else {
+      print('📍 GPS too far from route: ${minDistance.toStringAsFixed(1)}m, using GPS directly');
+      return gpsPosition;
+    }
+  }
+
+  /// Start Trip - GPS-based navigation with analytics
+  void _startTrip() async {
+    if (_routePoints.isEmpty) return;
+
+    // Check location permissions
+    bool serviceEnabled = await _location.serviceEnabled();
+    if (!serviceEnabled) {
+      serviceEnabled = await _location.requestService();
+      if (!serviceEnabled) {
+        _showLocationError('Location services are disabled');
+        return;
+      }
+    }
+
+    PermissionStatus permissionGranted = await _location.hasPermission();
+    if (permissionGranted == PermissionStatus.denied) {
+      permissionGranted = await _location.requestPermission();
+      if (permissionGranted != PermissionStatus.granted) {
+        _showLocationError('Location permission denied');
+        return;
+      }
+    }
+
+    // 📊 Initialize trip analytics
+    _tripStartTime = DateTime.now();
+    _totalDistanceTraveled = 0.0;
+    _currentSpeed = 0.0;
+    _offRouteCount = 0;
+    _recalculationCount = 0;
+    _travelPath.clear();
 
     setState(() {
       _isNavigating = true;
-      _currentWaypointIndex = 0;
-      _currentUserPosition = _routeResult!.coordinates[0];
       _currentStepIndex = 0;
+      _isFollowing = true;
     });
 
-    // Start timer to move along route
-    _navigationTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      _updateNavigationPosition();
-    });
+    // Configure location settings for navigation
+    await _location.changeSettings(
+      accuracy: LocationAccuracy.high,
+      interval: 2000, // Update every 2 seconds
+      distanceFilter: 5, // Update when moved 5 meters
+    );
 
-    print('🚗 Navigation started!');
+    // Start GPS location stream
+    _locationSubscription = _location.onLocationChanged.listen(
+      _onLocationUpdate,
+      onError: (error) {
+        print('❌ GPS error: $error');
+        _showLocationError('GPS error: $error');
+      },
+    );
+
+    // 📷 Start smart camera zoom updates
+    _startSmartCameraZoom();
+
+    // 🔊 Speak initial instruction
+    if (_voiceEnabled && _routeResult != null && _routeResult!.navigationSteps.isNotEmpty) {
+      final firstStep = _routeResult!.navigationSteps[0];
+      _speakInstruction(firstStep.instruction);
+    }
+
+    print('🚗 Advanced GPS navigation started!');
+    print('📊 Route has ${_routePoints.length} points, ${_routeResult?.navigationSteps.length ?? 0} steps');
   }
 
-  /// Stop navigation simulation
-  void _stopNavigation() {
-    _navigationTimer?.cancel();
-    setState(() {
-      _isNavigating = false;
-      _currentWaypointIndex = 0;
-      _currentUserPosition = null;
-      _currentBearing = 0.0;
-    });
-
-    print('🛑 Navigation stopped');
-  }
-
-  /// Update user position along route
-  void _updateNavigationPosition() {
-    if (_routeResult == null || _currentWaypointIndex >= _routeResult!.coordinates.length - 1) {
-      // Reached destination
-      _stopNavigation();
-      _showArrivalDialog();
+  /// Handle GPS location updates with advanced intelligent navigation
+  void _onLocationUpdate(LocationData locationData) {
+    if (!_isNavigating) return;
+    
+    if (locationData.latitude == null || locationData.longitude == null) {
+      print('❌ Invalid GPS data received');
       return;
     }
 
-    // Move to next waypoint
-    _currentWaypointIndex++;
-    final newPosition = _routeResult!.coordinates[_currentWaypointIndex];
+    final gpsPosition = LatLng(locationData.latitude!, locationData.longitude!);
+    
+    // Store previous position for bearing calculation
+    _previousCarPosition = _carPosition;
+    
+    // 📊 UPDATE TRIP ANALYTICS
+    if (_carPosition != null) {
+      _updateTripAnalytics(gpsPosition);
+    }
+    
+    // 📍 1. OFF-ROUTE DETECTION
+    final distanceToRoute = _getDistanceToNearestRoutePoint(gpsPosition);
+    
+    if (distanceToRoute > _offRouteThreshold) {
+      if (!_isOffRoute) {
+        print('🚨 User went off-route! Distance: ${distanceToRoute.toStringAsFixed(1)}m');
+        _offRouteCount++; // Analytics
+        setState(() {
+          _isOffRoute = true;
+        });
+        
+        // 📍 2. TRIGGER ROUTE RECALCULATION
+        _triggerRouteRecalculation(gpsPosition);
+      }
+    } else {
+      if (_isOffRoute) {
+        print('✅ User back on route! Distance: ${distanceToRoute.toStringAsFixed(1)}m');
+        setState(() {
+          _isOffRoute = false;
+        });
+      }
+    }
+    
+    // Snap GPS position to route (or use GPS directly if off-route)
+    final targetPosition = _isOffRoute ? gpsPosition : _snapToRoute(gpsPosition, _routePoints);
+    
+    // 📍 3. CALCULATE BEARING FOR MARKER ROTATION
+    if (_previousCarPosition != null) {
+      _currentBearing = _calculateBearing(_previousCarPosition!, targetPosition);
+    }
 
-    // Calculate bearing for map rotation
-    if (_currentUserPosition != null) {
-      _currentBearing = _calculateBearing(_currentUserPosition!, newPosition);
+    // 📍 4. SMOOTH MOVEMENT ANIMATION
+    _animateCarToPosition(targetPosition);
+
+    // 🔊 5. VOICE NAVIGATION - Check if should speak instruction
+    _checkVoiceInstruction();
+
+    // Update step progress based on GPS position
+    _checkStepReached();
+
+    // Check if arrived at destination
+    _checkArrival();
+
+    // Debug logs
+    print('📍 GPS Update: ${gpsPosition.latitude.toStringAsFixed(6)}, ${gpsPosition.longitude.toStringAsFixed(6)}');
+    print('📏 Distance to route: ${distanceToRoute.toStringAsFixed(1)}m');
+    print('🧭 Bearing: ${_currentBearing.toStringAsFixed(1)}°');
+    print('🚨 Off-route: $_isOffRoute');
+    print('⚡ Speed: ${_currentSpeed.toStringAsFixed(1)} km/h');
+    print('📊 Distance traveled: ${_totalDistanceTraveled.toStringAsFixed(2)} km');
+    print('🧭 Step Index: $_currentStepIndex / ${_routeResult?.navigationSteps.length ?? 0}');
+  }
+
+  /// Get distance from GPS position to nearest route point
+  double _getDistanceToNearestRoutePoint(LatLng gpsPosition) {
+    if (_routePoints.isEmpty) return 0.0;
+
+    double minDistance = double.infinity;
+    for (final routePoint in _routePoints) {
+      final distance = _calculateDistanceInMeters(gpsPosition, routePoint);
+      if (distance < minDistance) {
+        minDistance = distance;
+      }
+    }
+    return minDistance;
+  }
+
+  /// Trigger route recalculation when off-route with analytics
+  void _triggerRouteRecalculation(LatLng currentPosition) async {
+    // Prevent spam recalculation
+    if (_isRecalculating) return;
+    
+    final now = DateTime.now();
+    if (_lastRecalculationTime != null && 
+        now.difference(_lastRecalculationTime!) < _recalculationCooldown) {
+      print('⏳ Recalculation on cooldown, skipping...');
+      return;
     }
 
     setState(() {
-      _currentUserPosition = newPosition;
+      _isRecalculating = true;
+    });
+    
+    _lastRecalculationTime = now;
+    _recalculationCount++; // Analytics
+    
+    print('🔄 Recalculating route from current position... (Attempt #$_recalculationCount)');
+    
+    try {
+      // Call OSRM API with current GPS location as new source
+      final newRoute = await _routingService.getRoute(
+        currentPosition, // Use current GPS as new start
+        widget.destCoords, // Same destination
+      );
+
+      if (newRoute != null && mounted) {
+        print('✅ Route recalculated successfully!');
+        print('   New route: ${newRoute.coordinates.length} points, ${newRoute.navigationSteps.length} steps');
+        
+        setState(() {
+          _routeResult = newRoute;
+          _routePoints = newRoute.coordinates;
+          _currentStepIndex = 0; // Reset step index
+          _isRecalculating = false;
+        });
+        
+        // Update traffic analysis for new route
+        final trafficSegments = TrafficIntelligence.analyzeRouteTraffic(newRoute.coordinates);
+        setState(() {
+          _trafficSegments = trafficSegments;
+        });
+        
+        // Update navigation segments
+        _alignStepsWithRoute();
+        _splitRouteIntoSegments();
+        
+        // 🔊 Speak new route instruction
+        if (_voiceEnabled && newRoute.navigationSteps.isNotEmpty) {
+          _speakInstruction('Route recalculated. ${newRoute.navigationSteps[0].instruction}');
+        }
+        
+        // Show recalculation notification
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Row(
+              children: [
+                Icon(Icons.route, color: Colors.white),
+                SizedBox(width: 12),
+                Text('Route recalculated', style: TextStyle(fontWeight: FontWeight.bold)),
+              ],
+            ),
+            backgroundColor: Colors.blue,
+            duration: Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      } else {
+        print('❌ Route recalculation failed');
+        setState(() {
+          _isRecalculating = false;
+        });
+      }
+    } catch (e) {
+      print('❌ Route recalculation error: $e');
+      setState(() {
+        _isRecalculating = false;
+      });
+    }
+  }
+
+  /// Animate car marker to new position smoothly
+  void _animateCarToPosition(LatLng targetPosition) {
+    if (_carPosition == null) {
+      // First position - no animation needed
+      setState(() {
+        _carPosition = targetPosition;
+      });
+      _followCarWithCamera();
+      return;
+    }
+
+    // Cancel any existing animation
+    _smoothMovementTimer?.cancel();
+
+    final startPosition = _carPosition!;
+    final startTime = DateTime.now();
+    
+    _smoothMovementTimer = Timer.periodic(const Duration(milliseconds: 16), (timer) {
+      final elapsed = DateTime.now().difference(startTime);
+      final progress = (elapsed.inMilliseconds / _smoothMovementDuration.inMilliseconds).clamp(0.0, 1.0);
+      
+      if (progress >= 1.0) {
+        // Animation complete
+        timer.cancel();
+        setState(() {
+          _carPosition = targetPosition;
+        });
+        _followCarWithCamera();
+      } else {
+        // Interpolate position
+        final lat = startPosition.latitude + (targetPosition.latitude - startPosition.latitude) * progress;
+        final lng = startPosition.longitude + (targetPosition.longitude - startPosition.longitude) * progress;
+        
+        setState(() {
+          _carPosition = LatLng(lat, lng);
+        });
+        _followCarWithCamera();
+      }
+    });
+  }
+
+  /// 🔊 VOICE NAVIGATION - Speak navigation instruction
+  void _speakInstruction(String instruction) async {
+    if (!_voiceEnabled || instruction == _lastSpokenInstruction) return;
+    
+    _lastSpokenInstruction = instruction;
+    
+    try {
+      await _flutterTts.speak(instruction);
+      print('🔊 Speaking: $instruction');
+    } catch (e) {
+      print('❌ TTS Error: $e');
+    }
+  }
+
+  /// 🔊 Check if should speak upcoming instruction
+  void _checkVoiceInstruction() {
+    if (!_voiceEnabled || _routeResult == null || _carPosition == null) return;
+    
+    final steps = _routeResult!.navigationSteps;
+    if (_currentStepIndex >= steps.length - 1) return;
+    
+    final nextStep = steps[_currentStepIndex + 1];
+    if (nextStep.coordinate != null) {
+      final distanceToNextStep = _calculateDistanceInMeters(_carPosition!, nextStep.coordinate!);
+      
+      if (distanceToNextStep <= _voiceDistanceThreshold) {
+        final distanceText = distanceToNextStep > 50 
+            ? 'In ${distanceToNextStep.round()} meters'
+            : 'Now';
+        
+        _speakInstruction('$distanceText, ${nextStep.instruction}');
+      }
+    }
+  }
+
+  /// 📷 SMART CAMERA ZOOM - Start zoom updates based on speed
+  void _startSmartCameraZoom() {
+    _zoomUpdateTimer = Timer.periodic(const Duration(seconds: 3), (timer) {
+      if (!_isNavigating) {
+        timer.cancel();
+        return;
+      }
+      
+      _updateCameraZoomBasedOnSpeed();
+    });
+  }
+
+  /// 📷 Update camera zoom based on current speed
+  void _updateCameraZoomBasedOnSpeed() {
+    double targetZoom;
+    
+    if (_currentSpeed < 20) {
+      // Slow speed - zoom in for detail
+      targetZoom = 17.5;
+    } else if (_currentSpeed < 60) {
+      // Medium speed - balanced view
+      targetZoom = 15.5;
+    } else {
+      // High speed - zoom out for overview
+      targetZoom = 13.5;
+    }
+    
+    // Smooth zoom transition
+    if ((_currentZoom - targetZoom).abs() > 0.5) {
+      _currentZoom = targetZoom;
+      if (_isFollowing && _carPosition != null) {
+        _mapController.move(_carPosition!, _currentZoom);
+      }
+      print('📷 Camera zoom adjusted to ${_currentZoom.toStringAsFixed(1)} (speed: ${_currentSpeed.toStringAsFixed(1)} km/h)');
+    }
+  }
+
+  /// 📊 Calculate current speed from GPS data
+  void _calculateSpeed(LatLng newPosition) {
+    if (_previousCarPosition == null || _tripStartTime == null) {
+      _currentSpeed = 0.0;
+      return;
+    }
+    
+    final distance = _calculateDistanceInMeters(_previousCarPosition!, newPosition);
+    final timeDiff = DateTime.now().difference(_tripStartTime!).inSeconds;
+    
+    if (timeDiff > 0) {
+      // Convert m/s to km/h
+      _currentSpeed = (distance / 2) * 3.6; // Assuming 2-second GPS updates
+      _currentSpeed = _currentSpeed.clamp(0.0, 200.0); // Reasonable speed limits
+    }
+  }
+
+  /// 📊 Update trip analytics
+  void _updateTripAnalytics(LatLng newPosition) {
+    if (_previousCarPosition != null) {
+      final distance = _calculateDistanceInMeters(_previousCarPosition!, newPosition);
+      _totalDistanceTraveled += distance / 1000; // Convert to km
+    }
+    
+    // Add to travel path
+    _travelPath.add(newPosition);
+    
+    // Calculate speed
+    _calculateSpeed(newPosition);
+  }
+
+  /// Show location error dialog
+  void _showLocationError(String message) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.location_off, color: Colors.red),
+            SizedBox(width: 12),
+            Text('Location Error'),
+          ],
+        ),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Stop Trip - Cancel GPS tracking and cleanup intelligent navigation
+  void _stopTrip() {
+    print("🛑 Trip manually stopped");
+    
+    _stopGPSTracking();
+    _saveToHistory();
+    
+    setState(() {
+      _isNavigating = false;
+      _carPosition = null;
+      _previousCarPosition = null;
+      _currentBearing = 0.0;
+      _currentStepIndex = 0;
+      _isFollowing = true;
+      // Cleanup intelligent navigation state
+      _isOffRoute = false;
+      _isRecalculating = false;
+      _lastRecalculationTime = null;
     });
 
-    // Update camera to follow user
-    _mapController.move(newPosition, 16.0);
-    _mapController.rotate(_currentBearing);
+    // Cancel smooth movement timer
+    _smoothMovementTimer?.cancel();
 
-    // Check if reached a navigation step
-    _checkNavigationStepReached();
+    // Show trip stopped snackbar
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Row(
+          children: [
+            Icon(Icons.stop, color: Colors.white),
+            SizedBox(width: 12),
+            Text('Trip Stopped', style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
+        backgroundColor: Colors.orange,
+        duration: Duration(seconds: 3),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
 
-    print('🚗 Position: ${_currentWaypointIndex}/${_routeResult!.coordinates.length}, Bearing: ${_currentBearing.toStringAsFixed(1)}°');
+    print('🛑 GPS tracking and intelligent navigation stopped');
+  }
+
+  /// Save completed trip to history with analytics
+  void _saveToHistory() {
+    if (_routeResult == null) return;
+
+    // Calculate trip analytics
+    final actualDuration = _tripStartTime != null 
+        ? DateTime.now().difference(_tripStartTime!).inSeconds.toDouble()
+        : _routeResult!.duration;
+    
+    final averageSpeed = actualDuration > 0 
+        ? (_totalDistanceTraveled / (actualDuration / 3600))
+        : 0.0;
+
+    final history = RouteHistory(
+      source: widget.sourceName,
+      destination: widget.destName,
+      distance: _routeResult!.distance,
+      duration: _routeResult!.duration,
+      timestamp: DateTime.now(),
+      // Trip analytics
+      actualDistanceTraveled: _totalDistanceTraveled,
+      actualDuration: actualDuration,
+      averageSpeed: averageSpeed,
+      offRouteCount: _offRouteCount,
+      recalculationCount: _recalculationCount,
+    );
+
+    // Save to history service
+    HistoryService.add(history);
+    
+    print('📊 Trip analytics saved:');
+    print('   Planned: ${_routeResult!.formattedDistance}, ${_routeResult!.formattedDuration}');
+    print('   Actual: ${history.formattedActualDistance}, ${history.formattedActualDuration}');
+    print('   Average speed: ${history.formattedAverageSpeed}');
+    print('   Off-route events: $_offRouteCount');
+    print('   Recalculations: $_recalculationCount');
+  }
+
+  /// Legacy method - no longer needed for GPS navigation
+  void _updateCarPosition() {
+    // This method has been replaced by GPS-based location updates
+    // GPS updates happen in _onLocationUpdate() method
+  }
+
+  /// Legacy method - no longer needed for GPS navigation
+  void _manualNextStep() {
+    // Manual step control not needed with GPS navigation
+    // GPS automatically updates position based on real movement
+  }
+
+  /// Complete trip when arrived at destination with voice and analytics
+  void _completeTrip() {
+    print("🏁 Destination reached!");
+    
+    // 🔊 Speak arrival announcement
+    _speakInstruction('You have arrived at your destination');
+    
+    _stopGPSTracking();
+    _saveToHistory();
+    _showArrivalDialog();
+    
+    // Reset state after completion
+    setState(() {
+      _isNavigating = false;
+      _carPosition = null;
+      _previousCarPosition = null;
+      _currentBearing = 0.0;
+      _currentStepIndex = 0;
+      _isFollowing = true;
+      // Cleanup intelligent navigation state
+      _isOffRoute = false;
+      _isRecalculating = false;
+      _lastRecalculationTime = null;
+    });
+
+    // Cancel timers
+    _smoothMovementTimer?.cancel();
+    _zoomUpdateTimer?.cancel();
+
+    // Show trip completed snackbar
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Row(
+          children: [
+            Icon(Icons.flag, color: Colors.white),
+            SizedBox(width: 12),
+            Text('Trip Completed', style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
+        backgroundColor: Colors.green,
+        duration: Duration(seconds: 3),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+
+    print('🛑 Trip completed with advanced navigation features');
+  }
+
+  /// Stop GPS tracking
+  void _stopGPSTracking() {
+    _locationSubscription?.cancel();
+    _locationSubscription = null;
+  }
+
+  /// Check if arrived at destination
+  void _checkArrival() {
+    if (_carPosition == null) return;
+
+    final distanceToDestination = _calculateDistanceInMeters(_carPosition!, widget.destCoords);
+    
+    print('📏 Distance to destination: ${distanceToDestination.toStringAsFixed(1)}m');
+    
+    if (distanceToDestination <= _arrivalThreshold) {
+      _completeTrip();
+    }
+  }
+
+  /// Stop simulation timer
+  void _stopSimulationTimer() {
+    // Legacy method - no longer needed for GPS navigation
+    // GPS tracking is stopped via _stopGPSTracking()
+  }
+
+  /// ✅ FIX 4: Camera follow logic - camera follows marker
+  void _followCarWithCamera() {
+    if (_carPosition != null && _isFollowing) {
+      _mapController.move(_carPosition!, _mapController.camera.zoom);
+    }
   }
 
   /// Calculate bearing between two points
@@ -259,53 +935,65 @@ class _MapScreenState extends State<MapScreen> {
     return (bearing + 360) % 360; // Normalize to 0-360
   }
 
-  /// Check if user reached a navigation step
-  void _checkNavigationStepReached() {
-    if (_routeResult == null || _currentUserPosition == null) return;
+  /// Check step reached based on GPS position with voice navigation
+  void _checkStepReached() {
+    // Guard against navigation without movement
+    if (!_isNavigating) return;
+    
+    // Safety handling
+    if (_routeResult == null || _carPosition == null) return;
 
     final steps = _routeResult!.navigationSteps;
-    if (_currentStepIndex >= steps.length) return;
+    
+    if (steps.isEmpty) return;
+    if (_currentStepIndex >= steps.length - 1) return; // Already at last step
 
-    final currentStep = steps[_currentStepIndex];
-    if (currentStep.coordinate == null) return;
+    // Check if we're close to the next step's coordinate
+    final nextStepIndex = _currentStepIndex + 1;
+    if (nextStepIndex < steps.length) {
+      final nextStep = steps[nextStepIndex];
+      if (nextStep.coordinate != null) {
+        final distanceToNextStep = _calculateDistanceInMeters(_carPosition!, nextStep.coordinate!);
+        
+        // Trigger next step when within 50 meters
+        if (distanceToNextStep <= 50.0) {
+          setState(() {
+            _currentStepIndex = nextStepIndex;
+          });
 
-    // Check if close to step coordinate
-    final distance = _calculateDistance(_currentUserPosition!, currentStep.coordinate!);
-    final threshold = 0.0001; // Approximately 10-20 meters
+          print('✅ Reached step $_currentStepIndex: ${nextStep.instruction}');
 
-    if (distance < threshold) {
-      // Reached this step, move to next
-      setState(() {
-        _currentStepIndex++;
-      });
+          // 🔊 Speak the instruction immediately when step is reached
+          _speakInstruction(nextStep.instruction);
 
-      print('✅ Reached step ${_currentStepIndex}: ${currentStep.instruction}');
-
-      // Show notification
-      if (_currentStepIndex < steps.length) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                Icon(
-                  _getNavigationIcon(steps[_currentStepIndex].type),
-                  color: Colors.white,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    steps[_currentStepIndex].instruction,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
+          // Show notification with current turn instruction
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Row(
+                children: [
+                  Icon(
+                    _getNavigationIcon(nextStep.type),
+                    color: Colors.white,
                   ),
-                ),
-              ],
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      nextStep.instruction,
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+              duration: const Duration(seconds: 3),
+              behavior: SnackBarBehavior.floating,
+              backgroundColor: Colors.blue,
             ),
-            duration: const Duration(seconds: 2),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
+          );
+        }
       }
     }
+    
+    // Steps do NOT control trip completion - that's handled by _checkArrival()
   }
 
   /// Show arrival dialog
@@ -340,6 +1028,20 @@ class _MapScreenState extends State<MapScreen> {
       appBar: AppBar(
         title: const Text('Route Navigation'),
         actions: [
+          // Camera follow toggle button
+          if (_isNavigating)
+            IconButton(
+              icon: Icon(_isFollowing ? Icons.my_location : Icons.location_disabled),
+              onPressed: () {
+                setState(() {
+                  _isFollowing = !_isFollowing;
+                });
+                if (_isFollowing) {
+                  _followCarWithCamera(); // Re-center immediately
+                }
+              },
+              tooltip: _isFollowing ? 'Following GPS' : 'Follow GPS',
+            ),
           IconButton(
             icon: Icon(_showTrafficLegend ? Icons.layers : Icons.layers_outlined),
             onPressed: () {
@@ -361,6 +1063,17 @@ class _MapScreenState extends State<MapScreen> {
               initialZoom: 13,
               minZoom: 3,
               maxZoom: 18,
+              // ✅ FIX 7: Handle user interaction properly
+              onPositionChanged: (position, hasGesture) {
+                // ✅ CRITICAL: DO NOTHING to carPosition here
+                // User panning should NOT affect marker position
+                if (hasGesture && _isNavigating) {
+                  // User is manually panning during navigation
+                  setState(() {
+                    _isFollowing = false; // Disable auto-follow
+                  });
+                }
+              },
             ),
             children: [
               TileLayer(
@@ -421,46 +1134,75 @@ class _MapScreenState extends State<MapScreen> {
               // Markers
               MarkerLayer(
                 markers: [
-                  // Simulated user location marker (navigation arrow)
-                  Marker(
-                    point: widget.sourceCoords,
-                    width: 50,
-                    height: 50,
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: Colors.blue,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: Colors.white,
-                          width: 3,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.4),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
+                  // Intelligent car marker with rotation and off-route indication
+                  if (_isNavigating && _carPosition != null)
+                    Marker(
+                      point: _carPosition!, // GPS-driven position
+                      width: 50,
+                      height: 50,
+                      child: Transform.rotate(
+                        angle: _currentBearing * math.pi / 180, // Convert degrees to radians
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: _isOffRoute ? Colors.orange : Colors.blue, // Orange when off-route
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: _isOffRoute ? Colors.red : Colors.white, // Red border when off-route
+                              width: _isOffRoute ? 4 : 3, // Thicker border when off-route
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.4),
+                                blurRadius: 8,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
                           ),
-                        ],
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Icon(
+                                Icons.navigation,
+                                color: Colors.white,
+                                size: 28,
+                              ),
+                              // Recalculating indicator
+                              if (_isRecalculating)
+                                Positioned(
+                                  top: 2,
+                                  right: 2,
+                                  child: Container(
+                                    width: 12,
+                                    height: 12,
+                                    decoration: const BoxDecoration(
+                                      color: Colors.yellow,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: const Icon(
+                                      Icons.refresh,
+                                      color: Colors.black,
+                                      size: 8,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
                       ),
+                    ),
+                  // Source marker (green) - always shown
+                  if (!_isNavigating) // Hide during navigation to avoid confusion
+                    Marker(
+                      point: widget.sourceCoords,
+                      width: 40,
+                      height: 40,
                       child: const Icon(
-                        Icons.navigation,
-                        color: Colors.white,
-                        size: 28,
+                        Icons.location_on,
+                        color: Colors.green,
+                        size: 40,
                       ),
                     ),
-                  ),
-                  // Source marker (green)
-                  Marker(
-                    point: widget.sourceCoords,
-                    width: 40,
-                    height: 40,
-                    child: const Icon(
-                      Icons.location_on,
-                      color: Colors.green,
-                      size: 40,
-                    ),
-                  ),
-                  // Destination marker (red)
+                  // Destination marker (red) - always shown
                   Marker(
                     point: widget.destCoords,
                     width: 40,
@@ -471,8 +1213,8 @@ class _MapScreenState extends State<MapScreen> {
                       size: 40,
                     ),
                   ),
-                  // Navigation step markers
-                  if (_routeResult != null)
+                  // Navigation step markers - hide during navigation for cleaner view
+                  if (_routeResult != null && !_isNavigating)
                     ..._buildNavigationMarkers(),
                 ],
               ),
@@ -506,10 +1248,70 @@ class _MapScreenState extends State<MapScreen> {
               ),
             ),
           
+          // Off-route status banner
+          if (_isNavigating && _isOffRoute)
+            Positioned(
+              top: 16,
+              left: 16,
+              right: 16,
+              child: Card(
+                elevation: 8,
+                color: Colors.orange,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(12.0),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.warning,
+                        color: Colors.white,
+                        size: 24,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              'Off Route',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 16,
+                              ),
+                            ),
+                            Text(
+                              _isRecalculating ? 'Recalculating route...' : 'Searching for new route',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (_isRecalculating)
+                        const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          
           // Next turn banner (Google Maps style)
           if (_routeResult != null && !_isLoading)
             Positioned(
-              top: 16,
+              top: _isNavigating && _isOffRoute ? 80 : 16, // Move down if off-route banner is shown
               left: 16,
               right: 16,
               child: _buildNextTurnBanner(),
@@ -780,99 +1582,229 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-  /// Build next turn banner (Google Maps style)
+  /// Build enhanced next turn banner with multi-step preview
   Widget _buildNextTurnBanner() {
     if (_routeResult == null || _routeResult!.navigationSteps.isEmpty) {
       return const SizedBox.shrink();
     }
 
-    // Get the next step (current step index)
-    final nextStep = _currentStepIndex < _routeResult!.navigationSteps.length
-        ? _routeResult!.navigationSteps[_currentStepIndex]
-        : _routeResult!.navigationSteps.last;
+    final steps = _routeResult!.navigationSteps;
+    final currentStep = _currentStepIndex < steps.length
+        ? steps[_currentStepIndex]
+        : steps.last;
+    
+    // Get next step for preview
+    final nextStep = _currentStepIndex + 1 < steps.length
+        ? steps[_currentStepIndex + 1]
+        : null;
 
     return Card(
-      elevation: 8,
+      elevation: _isNavigating ? 12 : 8,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
       ),
       child: Container(
         padding: const EdgeInsets.all(16.0),
-        child: Row(
+        decoration: _isNavigating ? BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: _isOffRoute ? Colors.orange : Colors.blue,
+            width: 2,
+          ),
+        ) : null,
+        child: Column(
           children: [
-            // Turn icon
-            Container(
-              width: 56,
-              height: 56,
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Icon(
-                _getNavigationIcon(nextStep.type),
-                color: Theme.of(context).colorScheme.primary,
-                size: 32,
-              ),
-            ),
-            const SizedBox(width: 16),
-            
-            // Turn details
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'Next Turn',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Colors.grey[600],
-                          fontWeight: FontWeight.w500,
-                        ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    nextStep.instruction,
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.bold,
-                        ),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  if (nextStep.roadName.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4.0),
-                      child: Text(
-                        nextStep.roadName,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: Theme.of(context).colorScheme.primary,
-                              fontWeight: FontWeight.w600,
-                            ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            
-            // Distance
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.end,
+            // Current instruction
+            Row(
               children: [
-                Text(
-                  nextStep.formattedDistance,
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: Theme.of(context).colorScheme.primary,
-                      ),
+                // Turn icon
+                Container(
+                  width: 56,
+                  height: 56,
+                  decoration: BoxDecoration(
+                    color: _isNavigating 
+                        ? (_isOffRoute ? Colors.orange : Colors.blue).withValues(alpha: 0.2)
+                        : Theme.of(context).colorScheme.primary.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    _getNavigationIcon(currentStep.type),
+                    color: _isNavigating 
+                        ? (_isOffRoute ? Colors.orange : Colors.blue) 
+                        : Theme.of(context).colorScheme.primary,
+                    size: 32,
+                  ),
                 ),
-                Text(
-                  nextStep.formattedDuration,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: Colors.grey[600],
+                const SizedBox(width: 16),
+                
+                // Turn details
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            _isNavigating ? 'Current' : 'Next Turn',
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                  color: _isNavigating 
+                                      ? (_isOffRoute ? Colors.orange : Colors.blue) 
+                                      : Colors.grey[600],
+                                  fontWeight: FontWeight.w500,
+                                ),
+                          ),
+                          if (_isNavigating && _currentSpeed > 0)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 8.0),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: Colors.grey[200],
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  '${_currentSpeed.toStringAsFixed(0)} km/h',
+                                  style: const TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
+                      const SizedBox(height: 4),
+                      Text(
+                        currentStep.instruction,
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                              color: _isNavigating 
+                                  ? (_isOffRoute ? Colors.orange : Colors.blue) 
+                                  : null,
+                            ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (currentStep.roadName.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4.0),
+                          child: Text(
+                            currentStep.roadName,
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                  color: _isNavigating 
+                                      ? (_isOffRoute ? Colors.orange : Colors.blue) 
+                                      : Theme.of(context).colorScheme.primary,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                
+                // Distance and status
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (_isNavigating)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: _isOffRoute ? Colors.orange : Colors.blue,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          _isOffRoute ? 'OFF ROUTE' : 'NAVIGATING',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 4),
+                    Text(
+                      currentStep.formattedDistance,
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: _isNavigating 
+                                ? (_isOffRoute ? Colors.orange : Colors.blue) 
+                                : Theme.of(context).colorScheme.primary,
+                          ),
+                    ),
+                    Text(
+                      currentStep.formattedDuration,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Colors.grey[600],
+                          ),
+                    ),
+                  ],
                 ),
               ],
             ),
+            
+            // 🧭 MULTI-STEP PREVIEW - Show next instruction
+            if (_isNavigating && nextStep != null)
+              Column(
+                children: [
+                  const SizedBox(height: 12),
+                  const Divider(height: 1),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      // Small next turn icon
+                      Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: Colors.grey[200],
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Icon(
+                          _getNavigationIcon(nextStep.type),
+                          color: Colors.grey[600],
+                          size: 18,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Next: ${nextStep.instruction}',
+                              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    color: Colors.grey[700],
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            if (nextStep.roadName.isNotEmpty)
+                              Text(
+                                nextStep.roadName,
+                                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: Colors.grey[600],
+                                    ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                          ],
+                        ),
+                      ),
+                      Text(
+                        'in ${nextStep.formattedDistance}',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: Colors.grey[600],
+                              fontWeight: FontWeight.w500,
+                            ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
           ],
         ),
       ),
@@ -962,22 +1894,58 @@ class _MapScreenState extends State<MapScreen> {
                 
                 const SizedBox(height: 16),
                 
-                // Show Directions button
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    onPressed: () {
-                      setState(() {
-                        _showNavigationPanel = !_showNavigationPanel;
-                      });
-                    },
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
+                // Start Trip button (when not navigating) or Show Directions button
+                if (!_isNavigating)
+                  Column(
+                    children: [
+                      // Start Trip button - primary action
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton.icon(
+                          onPressed: _startTrip,
+                          style: ElevatedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 16),
+                            backgroundColor: Colors.green,
+                            foregroundColor: Colors.white,
+                          ),
+                          icon: const Icon(Icons.play_arrow),
+                          label: const Text('Start Trip', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      // Show Directions button - secondary action
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            setState(() {
+                              _showNavigationPanel = !_showNavigationPanel;
+                            });
+                          },
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 16),
+                          ),
+                          icon: Icon(_showNavigationPanel ? Icons.expand_less : Icons.directions),
+                          label: Text(_showNavigationPanel ? 'Hide Directions' : 'Show Directions'),
+                        ),
+                      ),
+                    ],
+                  )
+                else
+                  // Stop Trip button (when navigating)
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: _stopTrip,
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        backgroundColor: Colors.red,
+                        foregroundColor: Colors.white,
+                      ),
+                      icon: const Icon(Icons.stop),
+                      label: const Text('Stop Trip', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                     ),
-                    icon: Icon(_showNavigationPanel ? Icons.expand_less : Icons.directions),
-                    label: Text(_showNavigationPanel ? 'Hide Directions' : 'Show Directions'),
                   ),
-                ),
                 
                 // Navigation steps panel
                 if (_showNavigationPanel)

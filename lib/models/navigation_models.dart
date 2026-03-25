@@ -59,16 +59,6 @@ class NavigationStep {
     }
   }
 
-  factory NavigationStep.fromOpenRouteService(Map<String, dynamic> json) {
-    return NavigationStep(
-      instruction: json['instruction'] ?? 'Continue',
-      distance: (json['distance'] ?? 0) / 1000, // Convert m to km
-      duration: (json['duration'] ?? 0).toDouble(),
-      roadName: json['name'] ?? '',
-      type: json['type'] ?? 0,
-    );
-  }
-
   factory NavigationStep.mock(String instruction, double distanceKm) {
     return NavigationStep(
       instruction: instruction,

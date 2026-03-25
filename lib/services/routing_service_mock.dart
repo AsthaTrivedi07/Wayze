@@ -45,8 +45,8 @@ class MockRoutingService {
     );
   }
 
-  /// Generate waypoints between start and end
-  List<LatLng> _generateWaypoints(LatLng start, LatLng end, int count) {
+  /// Generate waypoints between start and end (made public for step generation)
+  List<LatLng> generateWaypoints(LatLng start, LatLng end, int count) {
     final waypoints = <LatLng>[];
     
     // Create a slight curve perpendicular to the direct line
@@ -69,6 +69,11 @@ class MockRoutingService {
     }
     
     return waypoints;
+  }
+
+  /// Generate waypoints between start and end (private method for internal use)
+  List<LatLng> _generateWaypoints(LatLng start, LatLng end, int count) {
+    return generateWaypoints(start, end, count);
   }
 
   /// Calculate distance between two points (Haversine formula)
