@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import 'package:flutter_polyline_points/flutter_polyline_points.dart';
 import '../models/navigation_models.dart';
+import '../models/traffic_models.dart';
+import 'route_segmentation_service.dart';
 
 /// Real OSRM routing service
 /// Uses Open Source Routing Machine for real turn-by-turn navigation
@@ -42,13 +45,14 @@ class RoutingService {
     LatLng end,
   ) async {
     try {
-      // Build OSRM URL: /route/v1/driving/{lon1},{lat1};{lon2},{lat2}
+      // 🎯 STEP 1: Build OSRM URL with polyline geometry format
       final url = Uri.parse(
         '$_baseUrl/${start.longitude},${start.latitude};${end.longitude},${end.latitude}'
-        '?overview=full&geometries=geojson&steps=true'
+        '?overview=full&geometries=polyline&steps=true'
       );
 
       print('📤 OSRM Request URL: $url');
+      print('🔍 Using polyline geometry format for real OSRM route data');
 
       final response = await http.get(url).timeout(const Duration(seconds: 15));
 
@@ -83,15 +87,48 @@ class RoutingService {
 
     final route = routes[0];
     
-    // Extract geometry coordinates
-    final geometry = route['geometry'];
+    // 🎯 STEP 2 & 3: Extract and decode polyline geometry
+    final geometry = route['geometry'] as String?;
     List<LatLng> coordinates = [];
     
-    if (geometry != null && geometry['coordinates'] != null) {
-      final coords = geometry['coordinates'] as List;
-      coordinates = coords
-          .map((coord) => LatLng(coord[1].toDouble(), coord[0].toDouble()))
-          .toList();
+    if (geometry != null && geometry.isNotEmpty) {
+      print('🔍 Extracting OSRM polyline geometry...');
+      print('   Raw geometry length: ${geometry.length} characters');
+      
+      try {
+        // Decode polyline using flutter_polyline_points
+        final polylinePoints = PolylinePoints();
+        final decodedPoints = polylinePoints.decodePolyline(geometry);
+        
+        // Convert to LatLng list
+        coordinates = decodedPoints.map((point) {
+          return LatLng(point.latitude, point.longitude);
+        }).toList();
+        
+        print('✅ Polyline decoded successfully!');
+        print('   Decoded points: ${coordinates.length}');
+        
+        // 🎯 STEP 6: Debug validation
+        if (coordinates.length <= 10) {
+          print('⚠️  WARNING: Route has only ${coordinates.length} points - OSRM response may not be parsed correctly');
+          print('   Expected: > 100 points for a proper route');
+        } else {
+          print('✅ Route validation passed: ${coordinates.length} points (follows roads with curves)');
+        }
+        
+        // Log first and last points for verification
+        if (coordinates.isNotEmpty) {
+          print('   First point: ${coordinates.first.latitude.toStringAsFixed(6)}, ${coordinates.first.longitude.toStringAsFixed(6)}');
+          print('   Last point: ${coordinates.last.latitude.toStringAsFixed(6)}, ${coordinates.last.longitude.toStringAsFixed(6)}');
+        }
+        
+      } catch (e) {
+        print('❌ Polyline decoding failed: $e');
+        print('   Falling back to empty coordinates');
+        coordinates = [];
+      }
+    } else {
+      print('❌ No geometry found in OSRM response');
     }
 
     // Extract navigation steps from legs
@@ -112,7 +149,11 @@ class RoutingService {
     final distance = (route['distance'] ?? 0).toDouble() / 1000; // Convert m to km
     final duration = (route['duration'] ?? 0).toDouble(); // Already in seconds
 
-    print('📊 Parsed route: ${coordinates.length} points, ${navigationSteps.length} steps');
+    print('📊 Final parsed route:');
+    print('   Coordinates: ${coordinates.length} points');
+    print('   Navigation steps: ${navigationSteps.length} steps');
+    print('   Distance: ${distance.toStringAsFixed(2)} km');
+    print('   Duration: ${(duration / 60).toStringAsFixed(1)} minutes');
     
     return RouteResult(
       coordinates: coordinates,
@@ -265,5 +306,119 @@ class RoutingService {
       'instruction': instruction,
       'type': instructionType,
     };
+  }
+
+  /// Generate route segments for traffic visualization
+  /// This method demonstrates how to use the route segmentation service
+  List<RouteSegment> generateRouteSegments(RouteResult route, {
+    double maxSegmentDistance = 1.0,
+    int chunkSize = 20, // 🎯 NEW: Chunk size for better visualization
+  }) {
+    print('\n🔧 ===== ROUTE SEGMENTATION =====');
+    print('📊 Input route: ${route.coordinates.length} points, ${route.formattedDistance}');
+    
+    // Build segments from route coordinates with chunking
+    final segments = RouteSegmentationService.buildSegmentsFromRoute(
+      route,
+      maxSegmentDistance: maxSegmentDistance,
+      chunkSize: chunkSize, // Pass chunk size for better visualization
+    );
+    
+    print('✅ Generated ${segments.length} route segments (chunked)');
+    print('   Reduction from point-to-point: ${route.coordinates.length - 1} → ${segments.length}');
+    print('   Average segment length: ${(route.distance / segments.length).toStringAsFixed(2)} km');
+    
+    // Log segment statistics
+    final stats = RouteSegmentationService.getTrafficStatistics(segments);
+    print('📈 Segment Statistics:');
+    print('   Total segments: ${stats['totalSegments']}');
+    print('   Total distance: ${stats['totalDistance'].toStringAsFixed(2)} km');
+    print('   Average segment: ${stats['averageSegmentLength'].toStringAsFixed(3)} km');
+    print('   Low traffic: ${stats['lowTrafficSegments']} (${stats['lowTrafficPercentage']}%)');
+    print('   Medium traffic: ${stats['mediumTrafficSegments']} (${stats['mediumTrafficPercentage']}%)');
+    print('   High traffic: ${stats['highTrafficSegments']} (${stats['highTrafficPercentage']}%)');
+    
+    return segments;
+  }
+
+  /// Apply traffic data to route segments
+  /// This method shows how to integrate traffic data with segments
+  List<RouteSegment> applyTrafficToSegments(
+    List<RouteSegment> segments,
+    List<EnhancedTrafficSegment> trafficData,
+  ) {
+    print('\n🚦 ===== APPLYING TRAFFIC DATA =====');
+    print('📊 Input: ${segments.length} segments, ${trafficData.length} traffic sources');
+    
+    final updatedSegments = RouteSegmentationService.applyTrafficData(segments, trafficData);
+    
+    // Log updated statistics
+    final stats = RouteSegmentationService.getTrafficStatistics(updatedSegments);
+    print('✅ Traffic applied to segments');
+    print('📈 Updated Statistics:');
+    print('   Low traffic: ${stats['lowTrafficSegments']} (${stats['lowTrafficPercentage']}%)');
+    print('   Medium traffic: ${stats['mediumTrafficSegments']} (${stats['mediumTrafficPercentage']}%)');
+    print('   High traffic: ${stats['highTrafficSegments']} (${stats['highTrafficPercentage']}%)');
+    
+    return updatedSegments;
+  }
+
+  /// Apply AI-powered traffic levels to route segments
+  /// This method demonstrates hybrid AI traffic assignment
+  List<RouteSegment> applyAITrafficToSegments(
+    List<RouteSegment> segments, {
+    DateTime? currentTime,
+  }) {
+    print('\n🤖 ===== AI TRAFFIC ASSIGNMENT =====');
+    print('📊 Processing ${segments.length} segments with AI logic');
+    
+    final segmentsWithAITraffic = RouteSegmentationService.applyAITrafficLevels(
+      segments,
+      currentTime: currentTime,
+    );
+    
+    return segmentsWithAITraffic;
+  }
+
+  /// Apply hybrid traffic (AI baseline + real data overlay)
+  List<RouteSegment> applyHybridTrafficToSegments(
+    List<RouteSegment> segments,
+    List<EnhancedTrafficSegment> realTrafficData, {
+    DateTime? currentTime,
+  }) {
+    print('\n🔄 ===== HYBRID TRAFFIC SYSTEM =====');
+    print('📊 Combining AI logic with ${realTrafficData.length} real traffic sources');
+    
+    final hybridSegments = RouteSegmentationService.applyHybridTraffic(
+      segments,
+      realTrafficData,
+      currentTime: currentTime,
+    );
+    
+    return hybridSegments;
+  }
+
+  /// Analyze traffic patterns for the route
+  Map<String, dynamic> analyzeRouteTrafficPatterns(
+    List<RouteSegment> segments, {
+    DateTime? currentTime,
+  }) {
+    print('\n📊 ===== TRAFFIC PATTERN ANALYSIS =====');
+    
+    final analysis = RouteSegmentationService.analyzeTrafficPatterns(
+      segments,
+      currentTime: currentTime,
+    );
+    
+    print('✅ Traffic analysis complete');
+    print('📈 Analysis Results:');
+    print('   Time: ${analysis['timeOfDay']} ${analysis['dayType']}');
+    print('   Traffic hotspots: ${analysis['hotspotCount']}');
+    if (analysis['longestHotspot'] != null) {
+      final hotspot = analysis['longestHotspot'] as Map<String, dynamic>;
+      print('   Longest hotspot: ${hotspot['distance'].toStringAsFixed(1)}km (${hotspot['segmentCount']} segments)');
+    }
+    
+    return analysis;
   }
 }

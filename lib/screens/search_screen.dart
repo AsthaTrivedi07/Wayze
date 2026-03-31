@@ -36,76 +36,67 @@ class _SearchScreenState
     super.dispose();
   }
 
-  /// Search for places using OpenStreetMap Nominatim
-  Future<
-    void
-  >
-  _searchPlaces(
-    String query,
-  ) async {
+  /// Search for places using enhanced geocoding with multiple results
+  Future<void> _searchPlaces(String query) async {
     if (query.trim().isEmpty) {
-      setState(
-        () {
-          _searchResults.clear();
-          _errorMessage = '';
-        },
-      );
+      setState(() {
+        _searchResults.clear();
+        _errorMessage = '';
+      });
       return;
     }
 
-    setState(
-      () {
-        _isSearching = true;
-        _errorMessage = '';
-      },
-    );
+    setState(() {
+      _isSearching = true;
+      _errorMessage = '';
+    });
 
     try {
-      final result = await _geocodingService.searchPlace(
-        query,
-      );
+      // Use the new multiple suggestions method for better results
+      final results = await _geocodingService.getMultipleSuggestions(query);
 
-      setState(
-        () {
-          _isSearching = false;
-          if (result !=
-              null) {
-            _searchResults = [
-              result,
-            ];
-            _errorMessage = '';
-          } else {
-            _searchResults.clear();
-            _errorMessage = 'No results found for "$query"';
-          }
-        },
-      );
-    } catch (
-      e
-    ) {
-      setState(
-        () {
-          _isSearching = false;
+      setState(() {
+        _isSearching = false;
+        if (results.isNotEmpty) {
+          _searchResults = results;
+          _errorMessage = '';
+        } else {
           _searchResults.clear();
-          _errorMessage = 'Search failed: ${e.toString()}';
-        },
-      );
+          _errorMessage = 'No results found for "$query".\nTry being more specific or check spelling.';
+        }
+      });
+    } catch (e) {
+      setState(() {
+        _isSearching = false;
+        _searchResults.clear();
+        // Provide user-friendly error messages
+        if (e.toString().contains('timed out')) {
+          _errorMessage = 'Search timed out. Please check your internet connection and try again.';
+        } else if (e.toString().contains('No results found')) {
+          _errorMessage = 'No results found for "$query".\nTry being more specific or check spelling.';
+        } else {
+          _errorMessage = 'Search failed. Please check your internet connection and try again.';
+        }
+      });
     }
   }
 
   /// Handle place selection
-  void _selectPlace(
-    GeocodingResult result,
-  ) {
-    Navigator.of(
-      context,
-    ).pop(
-      {
-        'name': result.shortName,
-        'coordinates': result.coordinates,
-        'fullName': result.displayName,
-      },
-    );
+  void _selectPlace(GeocodingResult result) {
+    Navigator.of(context).pop({
+      'name': result.shortName,
+      'coordinates': result.coordinates,
+      'fullName': result.displayName,
+    });
+  }
+  
+  /// Get location icon color based on distance
+  Color _getLocationIconColor(GeocodingResult result) {
+    if (result.isDistanceWarning) return Colors.orange;
+    if (result.distanceFromUser == null) return Colors.blue;
+    if (result.distanceFromUser! < 5.0) return Colors.green;
+    if (result.distanceFromUser! < 25.0) return Colors.blue;
+    return Colors.orange;
   }
 
   @override
@@ -294,25 +285,45 @@ class _SearchScreenState
                 vertical: 4,
               ),
               child: ListTile(
-                leading: const Icon(
+                leading: Icon(
                   Icons.location_on,
-                  color: Colors.red,
+                  color: _getLocationIconColor(result),
                 ),
-                title: Text(
-                  result.shortName,
-                ),
-                subtitle: Text(
-                  result.displayName,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                title: Text(result.shortName),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      result.displayName,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (result.distanceFromUser != null) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Text(
+                            result.qualityIndicator,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            result.distanceString,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.grey[600],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
                 ),
                 trailing: const Icon(
                   Icons.arrow_forward_ios,
                   size: 16,
                 ),
-                onTap: () => _selectPlace(
-                  result,
-                ),
+                onTap: () => _selectPlace(result),
               ),
             );
           },

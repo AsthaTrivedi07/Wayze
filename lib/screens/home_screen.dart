@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 import '../services/location_service.dart';
 import '../services/geocoding_service.dart';
+import '../widgets/location_suggestions_widget.dart';
 import 'map_screen.dart';
 import 'history_screen.dart';
 
@@ -156,23 +157,58 @@ class _HomeScreenState extends State<HomeScreen> {
         }
         
         print('🔍 Geocoding source: ${_sourceController.text.trim()}');
-        final sourceResult = await _geocodingService.searchPlace(
-          _sourceController.text.trim(),
-        );
         
-        if (sourceResult == null) {
+        // Get source suggestions
+        List<GeocodingResult> sourceSuggestions = [];
+        try {
+          sourceSuggestions = await _geocodingService.getLocationSuggestions(
+            _sourceController.text.trim(),
+          );
+        } catch (e) {
+          if (mounted) Navigator.pop(context);
+          _showAlertDialog(
+            'Source Location Error',
+            'Failed to search for source location: ${e.toString()}',
+          );
+          print('❌ Source geocoding error: $e');
+          return;
+        }
+        
+        if (sourceSuggestions.isEmpty) {
           if (mounted) Navigator.pop(context);
           _showAlertDialog(
             'Source Not Found',
-            'Could not find source location "${_sourceController.text.trim()}". Please try a different location name.',
+            'Could not find source location "${_sourceController.text.trim()}". Please try a different location name or be more specific.',
           );
           print('❌ Source geocoding failed');
           return;
         }
         
+        GeocodingResult? sourceResult;
+        
+        // If multiple results or distance warning, show smart suggestions
+        if (sourceSuggestions.length > 1 || sourceSuggestions.first.isDistanceWarning) {
+          if (mounted) Navigator.pop(context);
+          
+          // Show suggestions and wait for user selection
+          sourceResult = await _showLocationSuggestions(sourceSuggestions);
+          if (sourceResult == null) return; // User cancelled
+          
+          _showLoadingDialog('Preparing route...');
+        } else {
+          // Single good result, use it directly
+          sourceResult = sourceSuggestions.first;
+        }
+        
         sourceCoords = sourceResult.coordinates;
-        sourceName = _sourceController.text.trim();
+        sourceName = sourceResult.shortName;
         print('✅ Source geocoded: ${sourceResult.displayName}');
+        if (sourceResult.distanceFromUser != null) {
+          print('   📏 Distance from GPS: ${sourceResult.distanceString}');
+        }
+        if (sourceResult.selectionReason != null) {
+          print('   🎯 Selection reason: ${sourceResult.selectionReason}');
+        }
       }
 
       // Validate source coordinates
@@ -199,23 +235,58 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
-      // Get destination coordinates
+      // Get destination coordinates with smart suggestions
       print('🔍 Geocoding destination: ${_destinationController.text.trim()}');
-      final destResult = await _geocodingService.searchPlace(
-        _destinationController.text.trim(),
-      );
       
-      if (destResult == null) {
+      // First try to get multiple suggestions
+      List<GeocodingResult> suggestions = [];
+      try {
+        suggestions = await _geocodingService.getLocationSuggestions(
+          _destinationController.text.trim(),
+        );
+      } catch (e) {
+        if (mounted) Navigator.pop(context);
+        _showAlertDialog(
+          'Destination Location Error',
+          'Failed to search for destination: ${e.toString()}',
+        );
+        print('❌ Destination geocoding error: $e');
+        return;
+      }
+      
+      if (suggestions.isEmpty) {
         if (mounted) Navigator.pop(context);
         _showAlertDialog(
           'Destination Not Found',
-          'Could not find destination "${_destinationController.text.trim()}". Please try a different location name.',
+          'Could not find destination "${_destinationController.text.trim()}". Please try a different location name or be more specific.',
         );
         print('❌ Destination geocoding failed');
         return;
       }
       
+      GeocodingResult? destResult;
+      
+      // If multiple results or distance warning, show smart suggestions
+      if (suggestions.length > 1 || suggestions.first.isDistanceWarning) {
+        if (mounted) Navigator.pop(context);
+        
+        // Show suggestions and wait for user selection
+        destResult = await _showLocationSuggestions(suggestions);
+        if (destResult == null) return; // User cancelled
+        
+        _showLoadingDialog('Preparing route...');
+      } else {
+        // Single good result, use it directly
+        destResult = suggestions.first;
+      }
+      
       print('✅ Destination geocoded: ${destResult.displayName}');
+      if (destResult.distanceFromUser != null) {
+        print('   📏 Distance from GPS: ${destResult.distanceString}');
+      }
+      if (destResult.selectionReason != null) {
+        print('   🎯 Selection reason: ${destResult.selectionReason}');
+      }
 
       // Validate destination coordinates
       if (!_locationService.isValidCoordinate(
@@ -256,9 +327,9 @@ class _HomeScreenState extends State<HomeScreen> {
           MaterialPageRoute(
             builder: (context) => MapScreen(
               sourceCoords: sourceCoords!,
-              destCoords: destResult.coordinates,
+              destCoords: destResult!.coordinates,
               sourceName: sourceName,
-              destName: destResult.shortName,
+              destName: destResult!.shortName,
             ),
           ),
         );
@@ -288,6 +359,68 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
+    );
+  }
+  
+  /// Show loading dialog with custom message
+  void _showLoadingDialog(String message) {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        content: Row(
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(width: 16),
+            Expanded(child: Text(message)),
+          ],
+        ),
+      ),
+    );
+  }
+  
+  /// Show smart location suggestions with draggable bottom sheet
+  Future<GeocodingResult?> _showLocationSuggestions(List<GeocodingResult> suggestions) async {
+    final controller = DraggableScrollableController();
+    
+    return await showModalBottomSheet<GeocodingResult>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext context) {
+        return DraggableScrollableSheet(
+          controller: controller,
+          initialChildSize: 0.35,  // Increased from 0.25
+          minChildSize: 0.25,     // Increased from 0.2
+          maxChildSize: 0.9,      // Increased from 0.6 for full screen
+          builder: (context, scrollController) {
+            // Auto-expand if more than 3 results for better UX
+            if (suggestions.length > 3) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (controller.isAttached) {
+                  controller.animateTo(
+                    0.6,
+                    duration: const Duration(milliseconds: 300),
+                    curve: Curves.easeOut,
+                  );
+                }
+              });
+            }
+            
+            return LocationSuggestionsWidget(
+              suggestions: suggestions,
+              searchQuery: _destinationController.text.trim(),
+              scrollController: scrollController,
+              onLocationSelected: (result) {
+                Navigator.of(context).pop(result);
+              },
+              onDismiss: () {
+                Navigator.of(context).pop();
+              },
+            );
+          },
+        );
+      },
     );
   }
 

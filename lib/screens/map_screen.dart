@@ -6,10 +6,16 @@ import 'package:latlong2/latlong.dart';
 import 'package:location/location.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import '../services/routing_service.dart';
+import '../services/route_segmentation_service.dart';
+import '../services/ai_traffic_service.dart';
 import '../services/traffic_intelligence.dart';
+import '../services/hybrid_traffic_service.dart';
+import '../services/intelligent_rerouting_service.dart';
 import '../services/history_service.dart';
 import '../models/route_history.dart';
 import '../models/navigation_models.dart';
+import '../models/traffic_models.dart';
+import '../widgets/rerouting_widgets.dart';
 
 class MapScreen extends StatefulWidget {
   final LatLng sourceCoords;
@@ -31,16 +37,30 @@ class MapScreen extends StatefulWidget {
 
 class _MapScreenState extends State<MapScreen> {
   final RoutingService _routingService = RoutingService();
+  final HybridTrafficService _hybridTrafficService = HybridTrafficService();
+  final IntelligentReroutingService _reroutingService = IntelligentReroutingService();
   final MapController _mapController = MapController();
   
   RouteResult? _routeResult;
   bool _isLoading = true;
   String? _error;
-  bool _showTrafficLegend = true;
+  bool _showTrafficLegend = false; // Hidden by default
   List<TrafficSegment> _trafficSegments = [];
+  List<EnhancedTrafficSegment> _enhancedTrafficSegments = [];
+  List<RouteSegment> _routeSegments = []; // AI-powered route segments
   bool _showNavigationPanel = false;
   int? _highlightedSegmentIndex; // Track highlighted segment for interaction
   List<List<LatLng>> _navigationSegments = []; // Route split by navigation steps
+  
+  // 🎯 NAVIGATION MODE LOGIC
+  bool _isPreviewMode = false; // Preview mode vs Live navigation mode
+  
+  // Intelligent Rerouting State
+  ReroutingAnalysis? _currentReroutingAnalysis;
+  bool _showTrafficAlert = false;
+  bool _showReroutingProgress = false;
+  bool _showReroutingAnimation = false;
+  Timer? _reroutingAnalysisTimer;
   
   // GPS-based navigation - REAL location tracking with intelligent behavior
   bool _isNavigating = false;
@@ -91,6 +111,34 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void initState() {
     super.initState();
+    
+    // 🎯 DETERMINE NAVIGATION MODE
+    // Preview Mode: Custom source → destination (e.g., "Agra" → "Ayodhya")
+    // Live Navigation Mode: GPS → destination (e.g., "Current Location" → "Ayodhya")
+    _isPreviewMode = widget.sourceName != 'Current Location';
+    
+    print('\n🎯 ===== NAVIGATION MODE DETECTION =====');
+    print('📍 Source: ${widget.sourceName}');
+    print('📍 Destination: ${widget.destName}');
+    print('🎯 Mode: ${_isPreviewMode ? "PREVIEW MODE" : "LIVE NAVIGATION MODE"}');
+    
+    if (_isPreviewMode) {
+      print('📋 Preview Mode Features:');
+      print('   ✅ Show full route visualization');
+      print('   ✅ Display source and destination markers');
+      print('   ✅ Fit camera to route bounds');
+      print('   ❌ No GPS tracking');
+      print('   ❌ No off-route detection');
+      print('   ❌ No voice navigation');
+    } else {
+      print('🚗 Live Navigation Features:');
+      print('   ✅ GPS-based navigation');
+      print('   ✅ Off-route detection and rerouting');
+      print('   ✅ Voice navigation');
+      print('   ✅ Real-time position tracking');
+    }
+    print('=====================================\n');
+    
     _loadRoute();
     _initializeTTS();
   }
@@ -111,7 +159,9 @@ class _MapScreenState extends State<MapScreen> {
     _locationSubscription?.cancel();
     _smoothMovementTimer?.cancel();
     _zoomUpdateTimer?.cancel();
+    _reroutingAnalysisTimer?.cancel();
     _flutterTts.stop();
+    _reroutingService.resetReroutingState();
     super.dispose();
   }
 
@@ -128,14 +178,49 @@ class _MapScreenState extends State<MapScreen> {
       );
 
       if (route != null && mounted) {
-        // Analyze traffic for the route
-        final trafficSegments = TrafficIntelligence.analyzeRouteTraffic(
+        // Analyze traffic using hybrid system (HERE + AI fallback)
+        print('\n🔄 Starting hybrid traffic analysis...');
+        final enhancedTrafficSegments = await _hybridTrafficService.analyzeRouteTraffic(
           route.coordinates,
         );
         
+        // Fallback to legacy AI system if hybrid fails
+        List<TrafficSegment> legacyTrafficSegments = [];
+        if (enhancedTrafficSegments.isEmpty) {
+          print('⚠️  Hybrid traffic failed, using legacy AI system');
+          legacyTrafficSegments = TrafficIntelligence.analyzeRouteTraffic(
+            route.coordinates,
+          );
+        }
+        
+        // Generate AI-powered route segments for detailed traffic visualization
+        print('\n🤖 Generating AI-powered route segments...');
+        print('🔍 Route coordinates: ${route.coordinates.length} points');
+        if (route.coordinates.length >= 2) {
+          print('   First point: ${route.coordinates.first.latitude.toStringAsFixed(6)}, ${route.coordinates.first.longitude.toStringAsFixed(6)}');
+          print('   Last point: ${route.coordinates.last.latitude.toStringAsFixed(6)}, ${route.coordinates.last.longitude.toStringAsFixed(6)}');
+        }
+        
+        final routeSegments = _routingService.generateRouteSegments(route);
+        final segmentsWithAITraffic = _routingService.applyHybridTrafficToSegments(
+          routeSegments,
+          enhancedTrafficSegments,
+        );
+        
+        print('🔍 Generated segments: ${segmentsWithAITraffic.length}');
+        if (segmentsWithAITraffic.isNotEmpty) {
+          final firstSegment = segmentsWithAITraffic.first;
+          print('   First segment points: ${firstSegment.points.length}');
+          if (firstSegment.points.length == 2) {
+            print('⚠️  WARNING: First segment has only 2 points (straight line detected!)');
+          }
+        }
+        
         setState(() {
           _routeResult = route;
-          _trafficSegments = trafficSegments;
+          _enhancedTrafficSegments = enhancedTrafficSegments;
+          _trafficSegments = legacyTrafficSegments;
+          _routeSegments = segmentsWithAITraffic;
           _isLoading = false;
         });
         
@@ -169,49 +254,69 @@ class _MapScreenState extends State<MapScreen> {
   void _fitRouteBounds() {
     if (_routeResult == null) return;
 
-    final bounds = LatLngBounds.fromPoints([
-      widget.sourceCoords,
-      widget.destCoords,
-      ..._routeResult!.coordinates,
-    ]);
+    // 🎯 CAMERA BEHAVIOR BASED ON NAVIGATION MODE
+    if (_isPreviewMode) {
+      // Preview Mode: Show full route bounds
+      print('📷 Preview Mode: Fitting camera to full route bounds');
+      final bounds = LatLngBounds.fromPoints([
+        widget.sourceCoords,
+        widget.destCoords,
+        ..._routeResult!.coordinates,
+      ]);
 
-    _mapController.fitCamera(
-      CameraFit.bounds(
-        bounds: bounds,
-        padding: const EdgeInsets.all(50),
-      ),
-    );
+      _mapController.fitCamera(
+        CameraFit.bounds(
+          bounds: bounds,
+          padding: const EdgeInsets.all(50),
+        ),
+      );
+    } else {
+      // Live Navigation Mode: Center on current GPS position (will be set later)
+      print('📷 Live Navigation Mode: Camera will follow GPS position');
+      // Initial camera position - will be updated when GPS position is available
+      _mapController.move(widget.sourceCoords, 15);
+    }
   }
 
-  /// Initialize route points and get initial GPS position
+  /// Initialize route points and get initial position based on navigation mode
   void _onRouteGenerated(List<LatLng> points) async {
     setState(() {
       _routePoints = points;
       _currentStepIndex = 0;
     });
     
-    // Get initial GPS position
-    try {
-      final locationData = await _location.getLocation();
-      final gpsPosition = LatLng(locationData.latitude!, locationData.longitude!);
-      
-      // Snap initial position to route or use GPS directly
-      final snappedPosition = _snapToRoute(gpsPosition, _routePoints);
-      
+    // 🎯 DIFFERENT STARTING POINT LOGIC BASED ON MODE
+    if (_isPreviewMode) {
+      // Preview Mode: Use custom source coordinates (no GPS needed)
+      print('📍 Preview Mode: Using custom source coordinates');
       setState(() {
-        _carPosition = snappedPosition;
+        _carPosition = null; // No car position in preview mode
       });
-      
-      // Center map on current position
-      _mapController.move(_carPosition!, 15);
-      print('🗺️ Route generated: ${points.length} points, GPS position: $_carPosition');
-    } catch (e) {
-      print('❌ Failed to get initial GPS position: $e');
-      // Fallback to route start
-      setState(() {
-        _carPosition = points.first;
-      });
-      _mapController.move(_carPosition!, 15);
+    } else {
+      // Live Navigation Mode: Get GPS position
+      print('📍 Live Navigation Mode: Getting GPS position');
+      try {
+        final locationData = await _location.getLocation();
+        final gpsPosition = LatLng(locationData.latitude!, locationData.longitude!);
+        
+        // Snap initial position to route or use GPS directly
+        final snappedPosition = _snapToRoute(gpsPosition, _routePoints);
+        
+        setState(() {
+          _carPosition = snappedPosition;
+        });
+        
+        // Center map on current GPS position
+        _mapController.move(_carPosition!, 15);
+        print('🗺️ Route generated: ${points.length} points, GPS position: $_carPosition');
+      } catch (e) {
+        print('❌ Failed to get initial GPS position: $e');
+        // Fallback to route start
+        setState(() {
+          _carPosition = points.first;
+        });
+        _mapController.move(_carPosition!, 15);
+      }
     }
   }
 
@@ -432,10 +537,10 @@ class _MapScreenState extends State<MapScreen> {
       _updateTripAnalytics(gpsPosition);
     }
     
-    // 📍 1. OFF-ROUTE DETECTION
+    // 📍 1. OFF-ROUTE DETECTION (Only in Live Navigation Mode)
     final distanceToRoute = _getDistanceToNearestRoutePoint(gpsPosition);
     
-    if (distanceToRoute > _offRouteThreshold) {
+    if (!_isPreviewMode && distanceToRoute > _offRouteThreshold) {
       if (!_isOffRoute) {
         print('🚨 User went off-route! Distance: ${distanceToRoute.toStringAsFixed(1)}m');
         _offRouteCount++; // Analytics
@@ -443,7 +548,7 @@ class _MapScreenState extends State<MapScreen> {
           _isOffRoute = true;
         });
         
-        // 📍 2. TRIGGER ROUTE RECALCULATION
+        // 📍 2. TRIGGER ROUTE RECALCULATION (Only in Live Navigation Mode)
         _triggerRouteRecalculation(gpsPosition);
       }
     } else {
@@ -466,8 +571,15 @@ class _MapScreenState extends State<MapScreen> {
     // 📍 4. SMOOTH MOVEMENT ANIMATION
     _animateCarToPosition(targetPosition);
 
-    // 🔊 5. VOICE NAVIGATION - Check if should speak instruction
-    _checkVoiceInstruction();
+    // 🔊 5. VOICE NAVIGATION - Check if should speak instruction (Only in Live Navigation Mode)
+    if (!_isPreviewMode) {
+      _checkVoiceInstruction();
+    }
+
+    // 🚦 6. INTELLIGENT REROUTING - Analyze traffic ahead (Only in Live Navigation Mode)
+    if (!_isPreviewMode) {
+      _analyzeTrafficForRerouting();
+    }
 
     // Update step progress based on GPS position
     _checkStepReached();
@@ -1043,11 +1155,22 @@ class _MapScreenState extends State<MapScreen> {
               tooltip: _isFollowing ? 'Following GPS' : 'Follow GPS',
             ),
           IconButton(
-            icon: Icon(_showTrafficLegend ? Icons.layers : Icons.layers_outlined),
+            icon: Icon(_showTrafficLegend ? Icons.traffic : Icons.traffic_outlined),
             onPressed: () {
               setState(() {
                 _showTrafficLegend = !_showTrafficLegend;
               });
+              
+              // Auto-hide after 5 seconds when shown
+              if (_showTrafficLegend) {
+                Future.delayed(const Duration(seconds: 5), () {
+                  if (mounted) {
+                    setState(() {
+                      _showTrafficLegend = false;
+                    });
+                  }
+                });
+              }
             },
             tooltip: 'Toggle Traffic Legend',
           ),
@@ -1081,8 +1204,58 @@ class _MapScreenState extends State<MapScreen> {
                 userAgentPackageName: 'com.wayze.app',
               ),
               
+              // AI-powered route segments with traffic colors (PRIORITY)
+              if (_routeSegments.isNotEmpty)
+                PolylineLayer(
+                  polylines: _routeSegments.asMap().entries.map((entry) {
+                    final index = entry.key;
+                    final segment = entry.value;
+                    final isHighlighted = _highlightedSegmentIndex == index;
+                    
+                    // 🔍 DEBUG: Log segment points to detect straight lines
+                    if (index < 3) { // Log first 3 segments for debugging
+                      print('🔍 Segment $index points: ${segment.points.length} points');
+                      if (segment.points.length == 2) {
+                        print('⚠️  WARNING: Segment $index has only 2 points (potential straight line)');
+                        print('   Start: ${segment.points.first.latitude.toStringAsFixed(6)}, ${segment.points.first.longitude.toStringAsFixed(6)}');
+                        print('   End: ${segment.points.last.latitude.toStringAsFixed(6)}, ${segment.points.last.longitude.toStringAsFixed(6)}');
+                      }
+                    }
+                    
+                    return Polyline(
+                      points: segment.points,
+                      strokeWidth: isHighlighted ? 8 : 6,
+                      color: isHighlighted 
+                          ? Colors.white
+                          : segment.trafficColor,
+                      borderStrokeWidth: 2,
+                      borderColor: Colors.white.withValues(alpha: 0.7),
+                    );
+                  }).toList(),
+                )
+              // Enhanced traffic polylines with HERE + AI data
+              else if (_enhancedTrafficSegments.isNotEmpty)
+                PolylineLayer(
+                  polylines: _enhancedTrafficSegments.asMap().entries.map((entry) {
+                    final index = entry.key;
+                    final segment = entry.value;
+                    final isHighlighted = _highlightedSegmentIndex == index;
+                    
+                    return Polyline(
+                      points: segment.points,
+                      strokeWidth: isHighlighted ? 8 : 6,
+                      color: isHighlighted 
+                          ? Colors.white
+                          : HybridTrafficService.getTrafficColor(segment.trafficLevel),
+                      borderStrokeWidth: 2,
+                      borderColor: segment.source == 'here' 
+                          ? Colors.blue.withValues(alpha: 0.3) // Blue border for HERE data
+                          : Colors.grey.withValues(alpha: 0.3), // Grey border for AI data
+                    );
+                  }).toList(),
+                )
               // Route polylines - Navigation segments with different shades
-              if (_navigationSegments.isNotEmpty)
+              else if (_navigationSegments.isNotEmpty)
                 PolylineLayer(
                   polylines: _navigationSegments.asMap().entries.map((entry) {
                     final index = entry.key;
@@ -1104,14 +1277,14 @@ class _MapScreenState extends State<MapScreen> {
                     );
                   }).toList(),
                 )
-              // Fallback: Traffic segments
+              // Fallback: Legacy traffic segments (AI only)
               else if (_trafficSegments.isNotEmpty)
                 PolylineLayer(
                   polylines: _trafficSegments.map((segment) {
                     return Polyline(
                       points: segment.points,
                       strokeWidth: 6,
-                      color: _getTrafficColor(segment.trafficLevel),
+                      color: _getLegacyTrafficColor(segment.trafficLevel),
                       borderStrokeWidth: 2,
                       borderColor: Colors.white.withValues(alpha: 0.5),
                     );
@@ -1134,8 +1307,10 @@ class _MapScreenState extends State<MapScreen> {
               // Markers
               MarkerLayer(
                 markers: [
-                  // Intelligent car marker with rotation and off-route indication
-                  if (_isNavigating && _carPosition != null)
+                  // 🎯 NAVIGATION MODE SPECIFIC MARKERS
+                  
+                  // Live Navigation Mode: GPS marker (only when navigating)
+                  if (!_isPreviewMode && _isNavigating && _carPosition != null)
                     Marker(
                       point: _carPosition!, // GPS-driven position
                       width: 50,
@@ -1190,8 +1365,9 @@ class _MapScreenState extends State<MapScreen> {
                         ),
                       ),
                     ),
-                  // Source marker (green) - always shown
-                  if (!_isNavigating) // Hide during navigation to avoid confusion
+                  
+                  // Preview Mode: Source marker (always shown in preview mode)
+                  if (_isPreviewMode)
                     Marker(
                       point: widget.sourceCoords,
                       width: 40,
@@ -1202,7 +1378,21 @@ class _MapScreenState extends State<MapScreen> {
                         size: 40,
                       ),
                     ),
-                  // Destination marker (red) - always shown
+                  
+                  // Live Navigation Mode: Source marker (only when not navigating)
+                  if (!_isPreviewMode && !_isNavigating)
+                    Marker(
+                      point: widget.sourceCoords,
+                      width: 40,
+                      height: 40,
+                      child: const Icon(
+                        Icons.location_on,
+                        color: Colors.green,
+                        size: 40,
+                      ),
+                    ),
+                  
+                  // Destination marker (always shown in both modes)
                   Marker(
                     point: widget.destCoords,
                     width: 40,
@@ -1213,8 +1403,9 @@ class _MapScreenState extends State<MapScreen> {
                       size: 40,
                     ),
                   ),
-                  // Navigation step markers - hide during navigation for cleaner view
-                  if (_routeResult != null && !_isNavigating)
+                  
+                  // Navigation step markers (show in preview mode or when not navigating)
+                  if (_routeResult != null && (_isPreviewMode || !_isNavigating))
                     ..._buildNavigationMarkers(),
                 ],
               ),
@@ -1317,28 +1508,66 @@ class _MapScreenState extends State<MapScreen> {
               child: _buildNextTurnBanner(),
             ),
           
-          // Route info panel
+          // Route info panel with draggable sheet
           if (_routeResult != null)
-            Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              child: _buildRouteInfoPanel(),
+            DraggableScrollableSheet(
+              initialChildSize: 0.3,
+              minChildSize: 0.2,
+              maxChildSize: 0.85,
+              builder: (context, scrollController) {
+                return _buildRouteInfoPanel(scrollController);
+              },
             ),
           
-          // Traffic legend
-          if (_showTrafficLegend && _routeResult != null)
+          // Enhanced Traffic legend with HERE + AI data
+          if (_showTrafficLegend && (_routeSegments.isNotEmpty || _enhancedTrafficSegments.isNotEmpty || _trafficSegments.isNotEmpty))
             Positioned(
               top: 16,
               right: 16,
-              child: _buildTrafficLegend(),
+              child: _buildEnhancedTrafficLegend(),
             ),
+          
+          // 🚦 INTELLIGENT REROUTING UI COMPONENTS
+          
+          // Traffic Alert Banner
+          if (_showTrafficAlert && _currentReroutingAnalysis?.trafficAnalysis != null)
+            Positioned(
+              top: _isNavigating && _isOffRoute ? 140 : 100,
+              left: 0,
+              right: 0,
+              child: TrafficAlertBanner(
+                trafficAnalysis: _currentReroutingAnalysis!.trafficAnalysis!,
+                onDismiss: _dismissTrafficAlert,
+                onReroute: _currentReroutingAnalysis?.alternativeRoute != null 
+                    ? _showRerouteFromAlert 
+                    : null,
+                showRerouteButton: _currentReroutingAnalysis?.alternativeRoute != null,
+              ),
+            ),
+          
+          // Rerouting Progress Indicator
+          if (_showReroutingProgress)
+            const Positioned(
+              top: 100,
+              left: 0,
+              right: 0,
+              child: ReroutingProgressIndicator(
+                message: 'Switching to better route...',
+              ),
+            ),
+          
+          // Rerouting Animation Overlay
+          ReroutingAnimationOverlay(
+            isVisible: _showReroutingAnimation,
+            message: 'Switching to faster route...',
+          ),
         ],
       ),
     );
   }
 
-  Color _getTrafficColor(TrafficStatus status) {
+  /// Get legacy traffic color for backward compatibility
+  Color _getLegacyTrafficColor(TrafficStatus status) {
     switch (status) {
       case TrafficStatus.low:
         return Colors.green;
@@ -1811,37 +2040,30 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  Widget _buildRouteInfoPanel() {
+  Widget _buildRouteInfoPanel(ScrollController scrollController) {
     return Container(
       decoration: BoxDecoration(
         color: Theme.of(context).cardTheme.color,
         borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.2),
+            color: Colors.black.withValues(alpha: 0.2),
             blurRadius: 10,
             offset: const Offset(0, -2),
           ),
         ],
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
+      child: ListView(
+        controller: scrollController,
         children: [
           // Drag handle
-          Container(
-            margin: const EdgeInsets.symmetric(vertical: 8),
-            width: 40,
-            height: 4,
-            decoration: BoxDecoration(
-              color: Colors.grey,
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
+          _buildDragHandle(),
           
           Padding(
             padding: const EdgeInsets.all(20.0),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
                 // Route summary
                 Row(
@@ -1882,6 +2104,12 @@ class _MapScreenState extends State<MapScreen> {
                       icon: Icons.access_time,
                       label: 'Duration',
                       value: _routeResult!.formattedDuration,
+                      additionalWidget: _currentReroutingAnalysis?.trafficAnalysis != null
+                          ? TrafficDelayIndicator(
+                              delayMinutes: _currentReroutingAnalysis!.trafficAnalysis!.estimatedDelayMinutes,
+                              isVisible: _currentReroutingAnalysis!.trafficAnalysis!.hasHeavyTraffic,
+                            )
+                          : null,
                     ),
                     _buildStatItem(
                       icon: Icons.traffic,
@@ -1894,26 +2122,69 @@ class _MapScreenState extends State<MapScreen> {
                 
                 const SizedBox(height: 16),
                 
-                // Start Trip button (when not navigating) or Show Directions button
+                // 🎯 NAVIGATION MODE SPECIFIC BUTTONS
                 if (!_isNavigating)
                   Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      // Start Trip button - primary action
-                      SizedBox(
-                        width: double.infinity,
-                        child: ElevatedButton.icon(
-                          onPressed: _startTrip,
-                          style: ElevatedButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 16),
-                            backgroundColor: Colors.green,
-                            foregroundColor: Colors.white,
+                      // Start Trip button - only available in Live Navigation Mode
+                      if (!_isPreviewMode)
+                        SizedBox(
+                          width: double.infinity,
+                          child: ElevatedButton.icon(
+                            onPressed: _startTrip,
+                            style: ElevatedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 16),
+                              backgroundColor: Colors.green,
+                              foregroundColor: Colors.white,
+                            ),
+                            icon: const Icon(Icons.play_arrow),
+                            label: const Text('Start Trip', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                           ),
-                          icon: const Icon(Icons.play_arrow),
-                          label: const Text('Start Trip', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                         ),
-                      ),
-                      const SizedBox(height: 12),
-                      // Show Directions button - secondary action
+                      
+                      // Preview Mode: Show info that this is preview only
+                      if (_isPreviewMode)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 20),
+                          decoration: BoxDecoration(
+                            color: Colors.blue.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: Colors.blue.withValues(alpha: 0.3)),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.preview, color: Colors.blue),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Preview Mode',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.blue,
+                                      ),
+                                    ),
+                                    Text(
+                                      'Showing route from ${widget.sourceName} to ${widget.destName}',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.blue.withValues(alpha: 0.8),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      
+                      if (!_isPreviewMode) const SizedBox(height: 12),
+                      
+                      // Show Directions button - available in both modes
                       SizedBox(
                         width: double.infinity,
                         child: OutlinedButton.icon(
@@ -1932,7 +2203,7 @@ class _MapScreenState extends State<MapScreen> {
                     ],
                   )
                 else
-                  // Stop Trip button (when navigating)
+                  // Stop Trip button (when navigating) - only in Live Navigation Mode
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton.icon(
@@ -1958,12 +2229,28 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
+  /// Build drag handle for bottom sheet
+  Widget _buildDragHandle() {
+    return Center(
+      child: Container(
+        width: 40,
+        height: 5,
+        margin: const EdgeInsets.symmetric(vertical: 10),
+        decoration: BoxDecoration(
+          color: Colors.grey,
+          borderRadius: BorderRadius.circular(10),
+        ),
+      ),
+    );
+  }
+
   Widget _buildNavigationPanel() {
     final hasSteps = _routeResult != null && 
                      _routeResult!.navigationSteps.isNotEmpty;
     
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
         const SizedBox(height: 16),
         const Divider(),
@@ -1991,17 +2278,19 @@ class _MapScreenState extends State<MapScreen> {
             ),
           )
         else
-          // Navigation steps list
-          ListView.separated(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            itemCount: _routeResult!.navigationSteps.length,
-            separatorBuilder: (context, index) => const Divider(height: 1),
-            itemBuilder: (context, index) {
-              final step = _routeResult!.navigationSteps[index];
-              return _buildNavigationStep(step, index + 1);
-            },
-          ),
+          // Navigation steps as individual widgets (no nested ListView)
+          ...(_routeResult!.navigationSteps.asMap().entries.map((entry) {
+            final index = entry.key;
+            final step = entry.value;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildNavigationStep(step, index + 1),
+                if (index < _routeResult!.navigationSteps.length - 1)
+                  const Divider(height: 1),
+              ],
+            );
+          }).toList()),
       ],
     );
   }
@@ -2086,6 +2375,7 @@ class _MapScreenState extends State<MapScreen> {
     required String label,
     required String value,
     Color? color,
+    Widget? additionalWidget,
   }) {
     return Column(
       children: [
@@ -2095,17 +2385,168 @@ class _MapScreenState extends State<MapScreen> {
           size: 28,
         ),
         const SizedBox(height: 8),
-        Text(
-          value,
-          style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.bold,
-                color: color,
-              ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              value,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    color: color,
+                  ),
+            ),
+            if (additionalWidget != null) ...[
+              const SizedBox(width: 4),
+              additionalWidget,
+            ],
+          ],
         ),
         const SizedBox(height: 4),
         Text(
           label,
           style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+
+  /// Enhanced traffic legend with HERE + AI data source indication
+  Widget _buildEnhancedTrafficLegend() {
+    final hasHereData = _enhancedTrafficSegments.any((s) => s.source == 'here');
+    final hasAIData = _enhancedTrafficSegments.any((s) => s.source == 'ai') || _trafficSegments.isNotEmpty;
+    
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.traffic,
+                  size: 16,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  'Traffic',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            
+            // Traffic levels
+            _buildEnhancedLegendItem(
+              HybridTrafficService.getTrafficColor(TrafficLevel.low),
+              'Light',
+              Icons.check_circle,
+            ),
+            const SizedBox(height: 4),
+            _buildEnhancedLegendItem(
+              HybridTrafficService.getTrafficColor(TrafficLevel.medium),
+              'Moderate',
+              Icons.warning,
+            ),
+            const SizedBox(height: 4),
+            _buildEnhancedLegendItem(
+              HybridTrafficService.getTrafficColor(TrafficLevel.high),
+              'Heavy',
+              Icons.error,
+            ),
+            
+            // Data source indicators
+            if (hasHereData || hasAIData) ...[
+              const SizedBox(height: 8),
+              const Divider(height: 1),
+              const SizedBox(height: 8),
+              Text(
+                'Data Sources:',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 4),
+            ],
+            
+            if (hasHereData)
+              _buildDataSourceItem(
+                Colors.blue,
+                'HERE Traffic',
+                'Real-time data',
+              ),
+            
+            if (hasAIData) ...[
+              if (hasHereData) const SizedBox(height: 2),
+              _buildDataSourceItem(
+                Colors.grey,
+                'AI Traffic',
+                'Intelligent prediction',
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEnhancedLegendItem(Color color, String label, IconData icon) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 20,
+          height: 4,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Icon(icon, size: 12, color: color),
+        const SizedBox(width: 4),
+        Text(
+          label,
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+  
+  Widget _buildDataSourceItem(Color color, String source, String description) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 8,
+          height: 8,
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.3),
+            border: Border.all(color: color, width: 1),
+            shape: BoxShape.circle,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              source,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            Text(
+              description,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                fontSize: 10,
+                color: Theme.of(context).textTheme.bodySmall?.color?.withValues(alpha: 0.7),
+              ),
+            ),
+          ],
         ),
       ],
     );
@@ -2154,5 +2595,228 @@ class _MapScreenState extends State<MapScreen> {
         ),
       ],
     );
+  }
+  
+  /// Analyze traffic ahead for intelligent rerouting
+  void _analyzeTrafficForRerouting() {
+    if (!_isNavigating || _carPosition == null || _routeResult == null) return;
+    
+    // Throttle analysis to every 30 seconds
+    _reroutingAnalysisTimer?.cancel();
+    _reroutingAnalysisTimer = Timer(const Duration(seconds: 30), () async {
+      try {
+        print('\n🚦 Starting intelligent rerouting analysis...');
+        
+        final analysis = await _reroutingService.analyzeRouteForRerouting(
+          currentRoute: _routeResult!.coordinates,
+          currentPosition: _carPosition!,
+          destination: widget.destCoords,
+          currentStepIndex: _currentStepIndex,
+          routeId: _routeResult.hashCode.toString(),
+        );
+        
+        if (mounted) {
+          _handleReroutingAnalysis(analysis);
+        }
+      } catch (e) {
+        print('❌ Rerouting analysis error: $e');
+      }
+    });
+  }
+  
+  /// Handle rerouting analysis results
+  void _handleReroutingAnalysis(ReroutingAnalysis analysis) {
+    setState(() {
+      _currentReroutingAnalysis = analysis;
+    });
+    
+    switch (analysis.status) {
+      case ReroutingStatus.complete:
+        final recommendation = analysis.recommendation!;
+        
+        // Show traffic alert
+        if (analysis.trafficAnalysis?.hasHeavyTraffic == true) {
+          setState(() {
+            _showTrafficAlert = true;
+          });
+        }
+        
+        // Handle rerouting recommendation
+        switch (recommendation.action) {
+          case ReroutingAction.automaticReroute:
+            _performAutomaticReroute(analysis);
+            break;
+          case ReroutingAction.suggestReroute:
+            _showReroutingSuggestion(analysis);
+            break;
+          case ReroutingAction.noReroute:
+            // Just show traffic alert if heavy traffic detected
+            break;
+        }
+        
+        // Voice alert for heavy traffic
+        if (recommendation.shouldSpeak) {
+          _speakTrafficAlert(analysis.trafficAnalysis!);
+        }
+        break;
+        
+      case ReroutingStatus.noHeavyTraffic:
+        // Clear any existing traffic alerts
+        setState(() {
+          _showTrafficAlert = false;
+        });
+        break;
+        
+      default:
+        // Other statuses don't require UI updates
+        break;
+    }
+  }
+  
+  /// Perform automatic rerouting
+  void _performAutomaticReroute(ReroutingAnalysis analysis) async {
+    if (analysis.alternativeRoute == null) return;
+    
+    print('🔄 Performing automatic reroute...');
+    
+    setState(() {
+      _showReroutingAnimation = true;
+    });
+    
+    // Record rerouting attempt
+    _reroutingService.recordReroutingAttempt();
+    
+    // Voice announcement
+    _speakInstruction('Switching to faster route to avoid traffic');
+    
+    // Wait for animation
+    await Future.delayed(const Duration(seconds: 2));
+    
+    // Update route
+    _updateRouteWithAlternative(analysis.alternativeRoute!);
+    
+    setState(() {
+      _showReroutingAnimation = false;
+      _showTrafficAlert = false;
+    });
+    
+    print('✅ Automatic reroute completed');
+  }
+  
+  /// Show rerouting suggestion dialog
+  void _showReroutingSuggestion(ReroutingAnalysis analysis) {
+    showDialog(
+      context: context,
+      builder: (context) => ReroutingSuggestionDialog(
+        analysis: analysis,
+        onAccept: () {
+          Navigator.of(context).pop();
+          _acceptReroutingSuggestion(analysis);
+        },
+        onDecline: () {
+          Navigator.of(context).pop();
+          _declineReroutingSuggestion();
+        },
+      ),
+    );
+  }
+  
+  /// Accept rerouting suggestion
+  void _acceptReroutingSuggestion(ReroutingAnalysis analysis) async {
+    if (analysis.alternativeRoute == null) return;
+    
+    print('✅ User accepted rerouting suggestion');
+    
+    setState(() {
+      _showReroutingProgress = true;
+    });
+    
+    // Record rerouting attempt
+    _reroutingService.recordReroutingAttempt();
+    
+    // Voice announcement
+    _speakInstruction('Switching to better route');
+    
+    // Update route
+    _updateRouteWithAlternative(analysis.alternativeRoute!);
+    
+    setState(() {
+      _showReroutingProgress = false;
+      _showTrafficAlert = false;
+    });
+    
+    print('✅ User-accepted reroute completed');
+  }
+  
+  /// Decline rerouting suggestion
+  void _declineReroutingSuggestion() {
+    print('❌ User declined rerouting suggestion');
+    // Keep current route, just dismiss alerts after a delay
+    Timer(const Duration(seconds: 10), () {
+      if (mounted) {
+        setState(() {
+          _showTrafficAlert = false;
+        });
+      }
+    });
+  }
+  
+  /// Update route with alternative route
+  void _updateRouteWithAlternative(RouteResult alternativeRoute) {
+    setState(() {
+      _routeResult = alternativeRoute;
+      _routePoints = alternativeRoute.coordinates;
+      _currentStepIndex = 0;
+    });
+    
+    // Recalculate traffic for new route
+    _loadTrafficForRoute(alternativeRoute.coordinates);
+    
+    // Realign navigation steps
+    _alignStepsWithRoute();
+    
+    // Split route into segments
+    _splitRouteIntoSegments();
+    
+    print('🔄 Route updated with alternative');
+  }
+  
+  /// Load traffic data for route
+  void _loadTrafficForRoute(List<LatLng> routePoints) async {
+    try {
+      final enhancedTrafficSegments = await _hybridTrafficService.analyzeRouteTraffic(routePoints);
+      
+      if (mounted) {
+        setState(() {
+          _enhancedTrafficSegments = enhancedTrafficSegments;
+        });
+      }
+    } catch (e) {
+      print('❌ Error loading traffic for new route: $e');
+    }
+  }
+  
+  /// Speak traffic alert
+  void _speakTrafficAlert(TrafficSeverityAnalysis trafficAnalysis) {
+    if (!_voiceEnabled) return;
+    
+    final delayMinutes = trafficAnalysis.estimatedDelayMinutes.toStringAsFixed(0);
+    final message = 'Heavy traffic ahead. ${delayMinutes} minute delay detected. Finding better route.';
+    
+    _speakInstruction(message);
+  }
+  
+  /// Dismiss traffic alert
+  void _dismissTrafficAlert() {
+    setState(() {
+      _showTrafficAlert = false;
+    });
+  }
+  
+  /// Show reroute button in traffic alert
+  void _showRerouteFromAlert() {
+    if (_currentReroutingAnalysis?.alternativeRoute != null) {
+      _showReroutingSuggestion(_currentReroutingAnalysis!);
+    }
   }
 }
