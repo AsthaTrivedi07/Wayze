@@ -6,8 +6,7 @@ import '../models/navigation_models.dart';
 import '../models/traffic_models.dart';
 import 'route_segmentation_service.dart';
 
-/// Real OSRM routing service
-/// Uses Open Source Routing Machine for real turn-by-turn navigation
+/// OSRM routing service for real turn-by-turn navigation
 class RoutingService {
   static const String _baseUrl = 'http://router.project-osrm.org/route/v1/driving';
 
@@ -17,25 +16,15 @@ class RoutingService {
     LatLng end, {
     String profile = 'driving',
   }) async {
-    print('\n🗺️  ===== OSRM ROUTING SERVICE =====');
-    print('📍 START: ${start.latitude}, ${start.longitude}');
-    print('📍 END: ${end.latitude}, ${end.longitude}');
-    
     try {
       final result = await _getRouteFromOSRM(start, end);
       if (result != null) {
-        print('✅ OSRM API successful!');
-        print('   Route points: ${result.coordinates.length}');
-        print('   Navigation steps: ${result.navigationSteps.length}');
-        print('   Distance: ${result.formattedDistance}');
-        print('   Duration: ${result.formattedDuration}');
         return result;
       }
     } catch (e) {
-      print('❌ OSRM API failed: $e');
+      print('OSRM API failed: $e');
     }
     
-    print('❌ OSRM routing failed');
     return null;
   }
 

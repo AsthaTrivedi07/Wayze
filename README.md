@@ -1,53 +1,73 @@
-# WAYZE - Smart Traffic Management System
+# Wayze - Navigation App
 
-> AI-powered navigation with intelligent traffic analysis
+A Flutter-based navigation application with real-time traffic analysis and turn-by-turn directions.
 
-## 🎯 Status: FULLY FUNCTIONAL ✅
+## Features
 
-All features are working and ready for demonstration!
+- **GPS Navigation** - Real-time location tracking and routing
+- **Traffic Analysis** - Color-coded traffic visualization
+- **Turn-by-Turn Directions** - Voice-guided navigation
+- **Route Optimization** - Smart pathfinding with OSRM
+- **Interactive Map** - OpenStreetMap integration
 
-## 🚀 Quick Start
+## Getting Started
 
+### Prerequisites
+
+- Flutter SDK (3.0 or higher)
+- Android Studio / VS Code
+- Android device or emulator
+
+### Installation
+
+1. Clone the repository
 ```bash
-# Run the app
-flutter run
-
-# Or double-click
-RUN_APP.bat
+git clone <repository-url>
+cd wayze
 ```
 
-## ✨ Features
+2. Install dependencies
+```bash
+flutter pub get
+```
 
-### Working Now ✅
-- **GPS Location Detection** - Automatic current location
-- **Destination Search** - Find any place worldwide
-- **Route Generation** - Smart pathfinding (mock service)
-- **Traffic Visualization** - Color-coded route segments
-- **AI Traffic Intelligence** - Time and location-based analysis
-- **Interactive Map** - OpenStreetMap with zoom/pan
-- **Route Information** - Distance, duration, traffic level
-- **Professional UI** - Government-grade dark theme
+3. Run the app
+```bash
+flutter run
+```
 
-### Traffic Colors
-- 🟢 **Green** - Light traffic
-- 🟠 **Orange** - Moderate traffic
-- 🔴 **Red** - Heavy traffic
+## Usage
 
-## 🧪 Test It
+1. Launch the app and allow location permissions
+2. Enter your destination in the search field
+3. Tap "Find Route" to generate navigation
+4. Follow the turn-by-turn directions
 
-1. Open app → Wait for location
-2. Enter destination: **"Gorakhpur"**
-3. Tap **"Find Route"**
-4. See colored route on map! 🎨
+## Traffic Visualization
 
-## 📖 Documentation
+- **Green** - Light traffic, free flowing
+- **Yellow** - Moderate traffic, some delays
+- **Red** - Heavy traffic, significant delays
 
-| Guide | Purpose |
-|-------|---------|
-| `QUICK_REFERENCE.md` | One-page cheat sheet |
-| `TESTING_GUIDE.md` | Complete testing & demo script |
-| `API_KEY_SETUP.md` | How to get real API keys |
-| `FINAL_STATUS.md` | Detailed status report |
+## Architecture
+
+The app follows a clean architecture pattern with:
+
+- **Services** - API integrations and business logic
+- **Models** - Data structures and entities
+- **Widgets** - Reusable UI components
+- **Screens** - Main application views
+
+## Contributing
+
+1. Fork the repository
+2. Create a feature branch
+3. Make your changes
+4. Submit a pull request
+
+## License
+
+This project is licensed under the MIT License.
 | `PROJECT_OVERVIEW.md` | Full project documentation |
 
 ## 🔧 What Was Fixed

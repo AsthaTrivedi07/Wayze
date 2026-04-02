@@ -42,66 +42,66 @@ class _MapScreenState extends State<MapScreen> {
   RouteResult? _routeResult;
   bool _isLoading = true;
   String? _error;
-  bool _showTrafficLegend = false; // Hidden by default
+  bool _showTrafficLegend = false;
   List<TrafficSegment> _trafficSegments = [];
   List<EnhancedTrafficSegment> _enhancedTrafficSegments = [];
-  List<RouteSegment> _routeSegments = []; // AI-powered route segments
+  List<RouteSegment> _routeSegments = [];
   bool _showNavigationPanel = false;
-  int? _highlightedSegmentIndex; // Track highlighted segment for interaction
-  List<List<LatLng>> _navigationSegments = []; // Route split by navigation steps
+  int? _highlightedSegmentIndex;
+  List<List<LatLng>> _navigationSegments = [];
   
-  // 🎯 NAVIGATION MODE LOGIC
-  bool _isPreviewMode = false; // Preview mode vs Live navigation mode
+  // Navigation mode logic
+  bool _isPreviewMode = false;
   
-  // Intelligent Rerouting State
+  // Rerouting state
   ReroutingAnalysis? _currentReroutingAnalysis;
   bool _showTrafficAlert = false;
   bool _showReroutingProgress = false;
   bool _showReroutingAnimation = false;
   Timer? _reroutingAnalysisTimer;
   
-  // GPS-based navigation - REAL location tracking with intelligent behavior
+  // GPS navigation
   bool _isNavigating = false;
   Location _location = Location();
   StreamSubscription<LocationData>? _locationSubscription;
   
-  // Single Source of Truth for car position - GPS driven
-  LatLng? _carPosition; // Updated by GPS stream
-  LatLng? _previousCarPosition; // For bearing calculation and smooth movement
-  List<LatLng> _routePoints = []; // Route coordinates for snapping
+  // Car position tracking
+  LatLng? _carPosition;
+  LatLng? _previousCarPosition;
+  List<LatLng> _routePoints = [];
   double _currentBearing = 0.0;
   int _currentStepIndex = 0;
   
-  // Intelligent navigation features
+  // Navigation features
   bool _isOffRoute = false;
   bool _isRecalculating = false;
   DateTime? _lastRecalculationTime;
   Timer? _smoothMovementTimer;
   
-  // 🔊 VOICE NAVIGATION
+  // Voice navigation
   FlutterTts _flutterTts = FlutterTts();
   bool _voiceEnabled = true;
   String? _lastSpokenInstruction;
   
-  // 📊 TRIP ANALYTICS
+  // Trip analytics
   DateTime? _tripStartTime;
   double _totalDistanceTraveled = 0.0;
-  double _currentSpeed = 0.0; // km/h
+  double _currentSpeed = 0.0;
   int _offRouteCount = 0;
   int _recalculationCount = 0;
-  List<LatLng> _travelPath = []; // Track actual path taken
+  List<LatLng> _travelPath = [];
   
-  // 📷 SMART CAMERA ZOOM
+  // Camera control
   double _currentZoom = 15.0;
   Timer? _zoomUpdateTimer;
   
   // GPS settings
-  static const double _snapThreshold = 50.0; // meters - snap to route within this distance
-  static const double _offRouteThreshold = 50.0; // meters - trigger recalculation
-  static const double _arrivalThreshold = 30.0; // meters - trip completion threshold
-  static const Duration _recalculationCooldown = Duration(seconds: 10); // Prevent spam recalculation
-  static const Duration _smoothMovementDuration = Duration(milliseconds: 400); // Smooth animation
-  static const double _voiceDistanceThreshold = 100.0; // meters - speak instruction distance
+  static const double _snapThreshold = 50.0;
+  static const double _offRouteThreshold = 50.0;
+  static const double _arrivalThreshold = 30.0;
+  static const Duration _recalculationCooldown = Duration(seconds: 10);
+  static const Duration _smoothMovementDuration = Duration(milliseconds: 400);
+  static const double _voiceDistanceThreshold = 100.0;
   
   // Camera follow toggle
   bool _isFollowing = true;
@@ -110,32 +110,8 @@ class _MapScreenState extends State<MapScreen> {
   void initState() {
     super.initState();
     
-    // 🎯 DETERMINE NAVIGATION MODE
-    // Preview Mode: Custom source → destination (e.g., "Agra" → "Ayodhya")
-    // Live Navigation Mode: GPS → destination (e.g., "Current Location" → "Ayodhya")
+    // Determine navigation mode
     _isPreviewMode = widget.sourceName != 'Current Location';
-    
-    print('\n🎯 ===== NAVIGATION MODE DETECTION =====');
-    print('📍 Source: ${widget.sourceName}');
-    print('📍 Destination: ${widget.destName}');
-    print('🎯 Mode: ${_isPreviewMode ? "PREVIEW MODE" : "LIVE NAVIGATION MODE"}');
-    
-    if (_isPreviewMode) {
-      print('📋 Preview Mode Features:');
-      print('   ✅ Show full route visualization');
-      print('   ✅ Display source and destination markers');
-      print('   ✅ Fit camera to route bounds');
-      print('   ❌ No GPS tracking');
-      print('   ❌ No off-route detection');
-      print('   ❌ No voice navigation');
-    } else {
-      print('🚗 Live Navigation Features:');
-      print('   ✅ GPS-based navigation');
-      print('   ✅ Off-route detection and rerouting');
-      print('   ✅ Voice navigation');
-      print('   ✅ Real-time position tracking');
-    }
-    print('=====================================\n');
     
     _loadRoute();
     _initializeTTS();
@@ -147,8 +123,6 @@ class _MapScreenState extends State<MapScreen> {
     await _flutterTts.setSpeechRate(0.8);
     await _flutterTts.setVolume(1.0);
     await _flutterTts.setPitch(1.0);
-    
-    print('🔊 Voice navigation initialized');
   }
 
   @override
@@ -176,8 +150,7 @@ class _MapScreenState extends State<MapScreen> {
       );
 
       if (route != null && mounted) {
-        // Analyze traffic using hybrid system (HERE + AI fallback)
-        print('\n🔄 Starting hybrid traffic analysis...');
+        // Analyze traffic using hybrid system
         final enhancedTrafficSegments = await _hybridTrafficService.analyzeRouteTraffic(
           route.coordinates,
         );
@@ -185,34 +158,17 @@ class _MapScreenState extends State<MapScreen> {
         // Fallback to legacy AI system if hybrid fails
         List<TrafficSegment> legacyTrafficSegments = [];
         if (enhancedTrafficSegments.isEmpty) {
-          print('⚠️  Hybrid traffic failed, using legacy AI system');
           legacyTrafficSegments = TrafficIntelligence.analyzeRouteTraffic(
             route.coordinates,
           );
         }
         
         // Generate AI-powered route segments for detailed traffic visualization
-        print('\n🤖 Generating AI-powered route segments...');
-        print('🔍 Route coordinates: ${route.coordinates.length} points');
-        if (route.coordinates.length >= 2) {
-          print('   First point: ${route.coordinates.first.latitude.toStringAsFixed(6)}, ${route.coordinates.first.longitude.toStringAsFixed(6)}');
-          print('   Last point: ${route.coordinates.last.latitude.toStringAsFixed(6)}, ${route.coordinates.last.longitude.toStringAsFixed(6)}');
-        }
-        
         final routeSegments = _routingService.generateRouteSegments(route);
         final segmentsWithAITraffic = _routingService.applyHybridTrafficToSegments(
           routeSegments,
           enhancedTrafficSegments,
         );
-        
-        print('🔍 Generated segments: ${segmentsWithAITraffic.length}');
-        if (segmentsWithAITraffic.isNotEmpty) {
-          final firstSegment = segmentsWithAITraffic.first;
-          print('   First segment points: ${firstSegment.points.length}');
-          if (firstSegment.points.length == 2) {
-            print('⚠️  WARNING: First segment has only 2 points (straight line detected!)');
-          }
-        }
         
         setState(() {
           _routeResult = route;
@@ -222,7 +178,7 @@ class _MapScreenState extends State<MapScreen> {
           _isLoading = false;
         });
         
-        // ✅ FIX 5: Initialize route points and car position when route is generated
+        // Initialize route points and car position when route is generated
         _onRouteGenerated(route.coordinates);
         
         // Align navigation steps with route coordinates
@@ -252,10 +208,9 @@ class _MapScreenState extends State<MapScreen> {
   void _fitRouteBounds() {
     if (_routeResult == null) return;
 
-    // 🎯 CAMERA BEHAVIOR BASED ON NAVIGATION MODE
+    // Camera behavior based on navigation mode
     if (_isPreviewMode) {
       // Preview Mode: Show full route bounds
-      print('📷 Preview Mode: Fitting camera to full route bounds');
       final bounds = LatLngBounds.fromPoints([
         widget.sourceCoords,
         widget.destCoords,
@@ -269,9 +224,7 @@ class _MapScreenState extends State<MapScreen> {
         ),
       );
     } else {
-      // Live Navigation Mode: Center on current GPS position (will be set later)
-      print('📷 Live Navigation Mode: Camera will follow GPS position');
-      // Initial camera position - will be updated when GPS position is available
+      // Live Navigation Mode: Center on current GPS position
       _mapController.move(widget.sourceCoords, 15);
     }
   }
@@ -283,16 +236,14 @@ class _MapScreenState extends State<MapScreen> {
       _currentStepIndex = 0;
     });
     
-    // 🎯 DIFFERENT STARTING POINT LOGIC BASED ON MODE
+    // Different starting point logic based on mode
     if (_isPreviewMode) {
-      // Preview Mode: Use custom source coordinates (no GPS needed)
-      print('📍 Preview Mode: Using custom source coordinates');
+      // Preview Mode: Use custom source coordinates
       setState(() {
-        _carPosition = null; // No car position in preview mode
+        _carPosition = null;
       });
     } else {
       // Live Navigation Mode: Get GPS position
-      print('📍 Live Navigation Mode: Getting GPS position');
       try {
         final locationData = await _location.getLocation();
         final gpsPosition = LatLng(locationData.latitude!, locationData.longitude!);
@@ -306,9 +257,7 @@ class _MapScreenState extends State<MapScreen> {
         
         // Center map on current GPS position
         _mapController.move(_carPosition!, 15);
-        print('🗺️ Route generated: ${points.length} points, GPS position: $_carPosition');
       } catch (e) {
-        print('❌ Failed to get initial GPS position: $e');
         // Fallback to route start
         setState(() {
           _carPosition = points.first;
@@ -939,17 +888,7 @@ class _MapScreenState extends State<MapScreen> {
     print('   Recalculations: $_recalculationCount');
   }
 
-  /// Legacy method - no longer needed for GPS navigation
-  void _updateCarPosition() {
-    // This method has been replaced by GPS-based location updates
-    // GPS updates happen in _onLocationUpdate() method
-  }
 
-  /// Legacy method - no longer needed for GPS navigation
-  void _manualNextStep() {
-    // Manual step control not needed with GPS navigation
-    // GPS automatically updates position based on real movement
-  }
 
   /// Complete trip when arrived at destination with voice and analytics
   void _completeTrip() {
@@ -1018,11 +957,7 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-  /// Stop simulation timer
-  void _stopSimulationTimer() {
-    // Legacy method - no longer needed for GPS navigation
-    // GPS tracking is stopped via _stopGPSTracking()
-  }
+
 
   /// ✅ FIX 4: Camera follow logic - camera follows marker
   void _followCarWithCamera() {
@@ -1202,7 +1137,7 @@ class _MapScreenState extends State<MapScreen> {
                 userAgentPackageName: 'com.wayze.app',
               ),
               
-              // 🚦 TRAFFIC-COLORED ROUTE SEGMENTS CUT AT TURN POINTS
+              // Traffic-colored route segments cut at turn points
               if (_routeResult != null)
                 PolylineLayer(
                   polylines: [
@@ -1479,29 +1414,7 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  /// Get legacy traffic color for backward compatibility
-  Color _getLegacyTrafficColor(TrafficStatus status) {
-    switch (status) {
-      case TrafficStatus.low:
-        return Colors.green;
-      case TrafficStatus.medium:
-        return Colors.orange;
-      case TrafficStatus.high:
-        return Colors.red;
-    }
-  }
 
-  /// Get color for navigation segment with alternating shades
-  Color _getSegmentColor(int index, Color baseColor) {
-    // Use distinct cyan/teal colors for clear visual differentiation
-    final colors = [
-      const Color(0xFF00BCD4), // Cyan
-      const Color(0xFF26C6DA), // Light cyan
-      const Color(0xFF4DD0E1), // Lighter cyan
-      const Color(0xFF80DEEA), // Very light cyan
-    ];
-    return colors[index % colors.length];
-  }
 
   String _getOverallTrafficLevel() {
     if (_trafficSegments.isEmpty) return 'Unknown';
@@ -2465,50 +2378,7 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  Widget _buildTrafficLegend() {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              'Traffic',
-              style: Theme.of(context).textTheme.titleSmall,
-            ),
-            const SizedBox(height: 8),
-            _buildLegendItem(Colors.green, 'Light'),
-            const SizedBox(height: 4),
-            _buildLegendItem(Colors.orange, 'Moderate'),
-            const SizedBox(height: 4),
-            _buildLegendItem(Colors.red, 'Heavy'),
-          ],
-        ),
-      ),
-    );
-  }
 
-  Widget _buildLegendItem(Color color, String label) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 20,
-          height: 4,
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(2),
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          label,
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-      ],
-    );
-  }
   
   /// Analyze traffic ahead for intelligent rerouting
   void _analyzeTrafficForRerouting() {
@@ -2786,7 +2656,7 @@ class _MapScreenState extends State<MapScreen> {
       }
     }
     
-    print('🚦 Created ${polylines.length} turn-based traffic segments');
+    print('Created ${polylines.length} turn-based traffic segments');
     return polylines;
   }
 
@@ -2855,7 +2725,7 @@ class _MapScreenState extends State<MapScreen> {
       });
     }
     
-    print('🚦 Generated ${segments.length} traffic-aware segments with proper geometry');
+    print('Generated ${segments.length} traffic-aware segments with proper geometry');
     return segments;
   }
 }
