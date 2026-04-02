@@ -24,19 +24,42 @@ class RouteSegmentationService {
     final List<RouteSegment> segments = [];
     int segmentIndex = 0;
 
-    // 🎯 NEW APPROACH: Group points into chunks instead of point-by-point
-    for (int i = 0; i < points.length - 1; i += chunkSize) {
-      final chunkEnd = math.min(i + chunkSize, points.length - 1);
+    // 🎯 FIXED APPROACH: Ensure each segment has enough points for curves
+    for (int i = 0; i < points.length; i += chunkSize) {
+      final chunkEnd = math.min(i + chunkSize, points.length);
       
-      // Skip if chunk is too small
-      if (chunkEnd <= i) continue;
+      // 🔧 FIX: Ensure minimum segment size to preserve curves
+      if (chunkEnd - i < 3) {
+        // If remaining points are too few, merge with previous segment or skip
+        if (segments.isNotEmpty && i > 0) {
+          // Extend the last segment to include remaining points
+          final lastSegment = segments.removeLast();
+          final extendedPoints = points.sublist(lastSegment.segmentIndex * chunkSize, chunkEnd);
+          
+          // Recalculate distance for extended segment
+          double totalDistance = 0.0;
+          for (int j = 0; j < extendedPoints.length - 1; j++) {
+            totalDistance += RouteSegment.calculateDistance(extendedPoints[j], extendedPoints[j + 1]);
+          }
+          
+          segments.add(RouteSegment(
+            start: extendedPoints.first,
+            end: extendedPoints.last,
+            traffic: lastSegment.traffic,
+            distance: totalDistance,
+            segmentIndex: lastSegment.segmentIndex,
+            points: extendedPoints, // All points preserved
+          ));
+        }
+        break;
+      }
       
       final start = points[i];
-      final end = points[chunkEnd];
+      final end = points[chunkEnd - 1]; // Fix: use chunkEnd - 1
       
       // Calculate total distance for this chunk
       double totalDistance = 0.0;
-      for (int j = i; j < chunkEnd; j++) {
+      for (int j = i; j < chunkEnd - 1; j++) {
         totalDistance += RouteSegment.calculateDistance(points[j], points[j + 1]);
       }
       
@@ -45,8 +68,10 @@ class RouteSegmentationService {
         continue;
       }
 
-      // Create segment with all points in the chunk
-      final chunkPoints = points.sublist(i, chunkEnd + 1);
+      // 🔧 FIX: Create segment with all points in the chunk (preserving curves)
+      final chunkPoints = points.sublist(i, chunkEnd);
+      
+      print('🔍 Segment $segmentIndex: ${chunkPoints.length} points (${totalDistance.toStringAsFixed(3)}km)');
       
       segments.add(RouteSegment(
         start: start,
@@ -54,7 +79,7 @@ class RouteSegmentationService {
         traffic: TrafficLevel.low, // Default to low traffic (will be overridden by AI)
         distance: totalDistance,
         segmentIndex: segmentIndex,
-        points: chunkPoints, // Store all points for polyline rendering
+        points: chunkPoints, // 🎯 CRITICAL: Store all points for curve preservation
       ));
       
       segmentIndex++;
@@ -63,6 +88,22 @@ class RouteSegmentationService {
     print('✅ Generated ${segments.length} chunked segments (reduced from ${points.length - 1} point-to-point)');
     print('📈 Reduction ratio: ${((1 - segments.length / (points.length - 1)) * 100).toStringAsFixed(1)}%');
     print('🎨 Average points per segment: ${(points.length / segments.length).toStringAsFixed(1)}');
+    
+    // 🔧 VALIDATION: Check for segments with too few points
+    int invalidSegments = 0;
+    for (final segment in segments) {
+      if (segment.points.length < 3) {
+        invalidSegments++;
+        print('⚠️  WARNING: Segment ${segment.segmentIndex} has only ${segment.points.length} points');
+      }
+    }
+    
+    if (invalidSegments == 0) {
+      print('✅ All segments have sufficient points for curve rendering');
+    } else {
+      print('❌ Found $invalidSegments segments with insufficient points');
+    }
+    
     print('=====================================\n');
 
     return segments;
@@ -78,44 +119,6 @@ class RouteSegmentationService {
       maxSegmentDistance: maxSegmentDistance,
       chunkSize: chunkSize,
     );
-  }
-
-  /// Subdivide a long segment into smaller pieces
-  static List<RouteSegment> _subdivideSegment(
-    LatLng start, 
-    LatLng end, 
-    double maxDistance, 
-    int baseIndex,
-  ) {
-    final totalDistance = RouteSegment.calculateDistance(start, end);
-    final numSubSegments = (totalDistance / maxDistance).ceil();
-    final List<RouteSegment> subSegments = [];
-
-    for (int i = 0; i < numSubSegments; i++) {
-      final ratio1 = i / numSubSegments;
-      final ratio2 = (i + 1) / numSubSegments;
-
-      final segmentStart = _interpolateLatLng(start, end, ratio1);
-      final segmentEnd = _interpolateLatLng(start, end, ratio2);
-      final segmentDistance = RouteSegment.calculateDistance(segmentStart, segmentEnd);
-
-      subSegments.add(RouteSegment(
-        start: segmentStart,
-        end: segmentEnd,
-        traffic: TrafficLevel.low, // Default to low traffic
-        distance: segmentDistance,
-        segmentIndex: baseIndex + i,
-      ));
-    }
-
-    return subSegments;
-  }
-
-  /// Interpolate between two LatLng points
-  static LatLng _interpolateLatLng(LatLng start, LatLng end, double ratio) {
-    final lat = start.latitude + (end.latitude - start.latitude) * ratio;
-    final lng = start.longitude + (end.longitude - start.longitude) * ratio;
-    return LatLng(lat, lng);
   }
 
   /// Apply traffic data to segments based on proximity to traffic flows

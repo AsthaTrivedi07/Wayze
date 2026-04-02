@@ -6,8 +6,6 @@ import 'package:latlong2/latlong.dart';
 import 'package:location/location.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import '../services/routing_service.dart';
-import '../services/route_segmentation_service.dart';
-import '../services/ai_traffic_service.dart';
 import '../services/traffic_intelligence.dart';
 import '../services/hybrid_traffic_service.dart';
 import '../services/intelligent_rerouting_service.dart';
@@ -1204,103 +1202,18 @@ class _MapScreenState extends State<MapScreen> {
                 userAgentPackageName: 'com.wayze.app',
               ),
               
-              // AI-powered route segments with traffic colors (PRIORITY)
-              if (_routeSegments.isNotEmpty)
-                PolylineLayer(
-                  polylines: _routeSegments.asMap().entries.map((entry) {
-                    final index = entry.key;
-                    final segment = entry.value;
-                    final isHighlighted = _highlightedSegmentIndex == index;
-                    
-                    // 🔍 DEBUG: Log segment points to detect straight lines
-                    if (index < 3) { // Log first 3 segments for debugging
-                      print('🔍 Segment $index points: ${segment.points.length} points');
-                      if (segment.points.length == 2) {
-                        print('⚠️  WARNING: Segment $index has only 2 points (potential straight line)');
-                        print('   Start: ${segment.points.first.latitude.toStringAsFixed(6)}, ${segment.points.first.longitude.toStringAsFixed(6)}');
-                        print('   End: ${segment.points.last.latitude.toStringAsFixed(6)}, ${segment.points.last.longitude.toStringAsFixed(6)}');
-                      }
-                    }
-                    
-                    return Polyline(
-                      points: segment.points,
-                      strokeWidth: isHighlighted ? 8 : 6,
-                      color: isHighlighted 
-                          ? Colors.white
-                          : segment.trafficColor,
-                      borderStrokeWidth: 2,
-                      borderColor: Colors.white.withValues(alpha: 0.7),
-                    );
-                  }).toList(),
-                )
-              // Enhanced traffic polylines with HERE + AI data
-              else if (_enhancedTrafficSegments.isNotEmpty)
-                PolylineLayer(
-                  polylines: _enhancedTrafficSegments.asMap().entries.map((entry) {
-                    final index = entry.key;
-                    final segment = entry.value;
-                    final isHighlighted = _highlightedSegmentIndex == index;
-                    
-                    return Polyline(
-                      points: segment.points,
-                      strokeWidth: isHighlighted ? 8 : 6,
-                      color: isHighlighted 
-                          ? Colors.white
-                          : HybridTrafficService.getTrafficColor(segment.trafficLevel),
-                      borderStrokeWidth: 2,
-                      borderColor: segment.source == 'here' 
-                          ? Colors.blue.withValues(alpha: 0.3) // Blue border for HERE data
-                          : Colors.grey.withValues(alpha: 0.3), // Grey border for AI data
-                    );
-                  }).toList(),
-                )
-              // Route polylines - Navigation segments with different shades
-              else if (_navigationSegments.isNotEmpty)
-                PolylineLayer(
-                  polylines: _navigationSegments.asMap().entries.map((entry) {
-                    final index = entry.key;
-                    final segment = entry.value;
-                    final isHighlighted = _highlightedSegmentIndex == index;
-                    
-                    // Alternate colors for visual distinction
-                    final baseColor = Theme.of(context).colorScheme.primary;
-                    final segmentColor = isHighlighted
-                        ? Colors.orange // Highlighted segment
-                        : _getSegmentColor(index, baseColor);
-                    
-                    return Polyline(
-                      points: segment,
-                      strokeWidth: isHighlighted ? 8 : 6,
-                      color: segmentColor,
-                      borderStrokeWidth: 2,
-                      borderColor: Colors.white.withValues(alpha: 0.7),
-                    );
-                  }).toList(),
-                )
-              // Fallback: Legacy traffic segments (AI only)
-              else if (_trafficSegments.isNotEmpty)
-                PolylineLayer(
-                  polylines: _trafficSegments.map((segment) {
-                    return Polyline(
-                      points: segment.points,
-                      strokeWidth: 6,
-                      color: _getLegacyTrafficColor(segment.trafficLevel),
-                      borderStrokeWidth: 2,
-                      borderColor: Colors.white.withValues(alpha: 0.5),
-                    );
-                  }).toList(),
-                )
-              // Fallback: Single route polyline
-              else if (_routeResult != null)
+              // 🚦 TRAFFIC-COLORED ROUTE SEGMENTS CUT AT TURN POINTS
+              if (_routeResult != null)
                 PolylineLayer(
                   polylines: [
+                    // Background route line (shadow effect)
                     Polyline(
                       points: _routeResult!.coordinates,
-                      strokeWidth: 5,
-                      color: Colors.blue,
-                      borderStrokeWidth: 2,
-                      borderColor: Colors.white,
+                      strokeWidth: 14,
+                      color: Colors.black.withValues(alpha: 0.2),
                     ),
+                    // Traffic-colored segments cut at navigation turns
+                    ..._buildTurnBasedTrafficSegments(),
                   ],
                 ),
               
@@ -2818,5 +2731,131 @@ class _MapScreenState extends State<MapScreen> {
     if (_currentReroutingAnalysis?.alternativeRoute != null) {
       _showReroutingSuggestion(_currentReroutingAnalysis!);
     }
+  }
+
+  /// Build traffic-colored route segments cut at navigation turn points
+  List<Polyline> _buildTurnBasedTrafficSegments() {
+    if (_routeResult == null || _routeResult!.navigationSteps.isEmpty) {
+      // Fallback: create traffic segments without turn points
+      return _createTrafficAwareSegments(_routeResult!.coordinates).map((segment) {
+        return Polyline(
+          points: segment['points'] as List<LatLng>,
+          strokeWidth: 10,
+          color: segment['color'] as Color,
+          borderStrokeWidth: 2,
+          borderColor: Colors.white,
+        );
+      }).toList();
+    }
+
+    final polylines = <Polyline>[];
+    final routePoints = _routeResult!.coordinates;
+    final navigationSteps = _routeResult!.navigationSteps;
+    
+    // Find route indices for each navigation step
+    final stepIndices = <int>[];
+    for (final step in navigationSteps) {
+      if (step.coordinate != null) {
+        final closestIndex = _findClosestRouteIndex(step.coordinate!, routePoints);
+        stepIndices.add(closestIndex);
+      }
+    }
+    
+    // Create segments between turn points with traffic colors
+    for (int i = 0; i < stepIndices.length - 1; i++) {
+      final startIndex = stepIndices[i];
+      final endIndex = stepIndices[i + 1];
+      
+      if (startIndex < endIndex && endIndex < routePoints.length) {
+        final segmentPoints = routePoints.sublist(startIndex, endIndex + 1);
+        
+        if (segmentPoints.length >= 2) {
+          // Assign traffic color to this segment
+          final trafficColor = _getTrafficColorForSegment(i);
+          
+          polylines.add(
+            Polyline(
+              points: segmentPoints,
+              strokeWidth: 10,
+              color: trafficColor,
+              borderStrokeWidth: 2,
+              borderColor: Colors.white,
+            ),
+          );
+        }
+      }
+    }
+    
+    print('🚦 Created ${polylines.length} turn-based traffic segments');
+    return polylines;
+  }
+
+  /// Find the closest route point index for a navigation step coordinate
+  int _findClosestRouteIndex(LatLng stepCoordinate, List<LatLng> routePoints) {
+    double minDistance = double.infinity;
+    int closestIndex = 0;
+    
+    for (int i = 0; i < routePoints.length; i++) {
+      final distance = _calculateDistanceInMeters(stepCoordinate, routePoints[i]);
+      if (distance < minDistance) {
+        minDistance = distance;
+        closestIndex = i;
+      }
+    }
+    
+    return closestIndex;
+  }
+
+  /// Get traffic color for a specific segment (simulated traffic)
+  Color _getTrafficColorForSegment(int segmentIndex) {
+    // Simulate realistic traffic distribution
+    final random = math.Random(segmentIndex * 42); // Deterministic seed
+    final trafficValue = random.nextDouble();
+    
+    if (trafficValue < 0.6) {
+      return const Color(0xFF34A853); // Green - no traffic (60% chance)
+    } else if (trafficValue < 0.85) {
+      return const Color(0xFFFBBC04); // Yellow - moderate traffic (25% chance)
+    } else {
+      return const Color(0xFFEA4335); // Red - heavy traffic (15% chance)
+    }
+  }
+
+  /// Create traffic-aware segments that preserve OSRM route geometry
+  List<Map<String, dynamic>> _createTrafficAwareSegments(List<LatLng> routePoints) {
+    final segments = <Map<String, dynamic>>[];
+    
+    if (routePoints.length < 2) return segments;
+    
+    // Create segments that follow the actual route curves
+    final segmentSize = math.max(10, (routePoints.length / 8).ceil()); // Smaller segments for better curves
+    
+    for (int i = 0; i < routePoints.length; i += segmentSize) {
+      final endIndex = math.min(i + segmentSize + 5, routePoints.length); // Overlap for smooth curves
+      final segmentPoints = routePoints.sublist(i, endIndex);
+      
+      if (segmentPoints.length < 2) continue;
+      
+      // Simulate traffic levels with some logic based on position
+      final random = math.Random(i); // Deterministic for consistent colors
+      final trafficValue = random.nextDouble();
+      
+      Color segmentColor;
+      if (trafficValue < 0.6) {
+        segmentColor = const Color(0xFF34A853); // Green - no traffic (60% chance)
+      } else if (trafficValue < 0.85) {
+        segmentColor = const Color(0xFFFBBC04); // Yellow - moderate traffic (25% chance)
+      } else {
+        segmentColor = const Color(0xFFEA4335); // Red - heavy traffic (15% chance)
+      }
+      
+      segments.add({
+        'points': segmentPoints,
+        'color': segmentColor,
+      });
+    }
+    
+    print('🚦 Generated ${segments.length} traffic-aware segments with proper geometry');
+    return segments;
   }
 }
